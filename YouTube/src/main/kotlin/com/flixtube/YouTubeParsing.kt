@@ -113,7 +113,7 @@ object YouTubeParsing {
         return out
     }
 
-    /** Continuation token that points at the next search page, when there is one. */
+    /** Continuation token that points at the next search or browse page, when there is one. */
     fun searchContinuationToken(root: JsonNode?): String? {
         if (root == null) return null
         val commands = mutableListOf<JsonNode>()
@@ -121,9 +121,30 @@ object YouTubeParsing {
         for (c in commands) {
             val token = text(c, "token") ?: continue
             val request = text(c, "request")
-            if (request == null || request == "CONTINUATION_REQUEST_TYPE_SEARCH") return token
+            if (request == null ||
+                request == "CONTINUATION_REQUEST_TYPE_SEARCH" ||
+                request == "CONTINUATION_REQUEST_TYPE_BROWSE"
+            ) return token
         }
         return null
+    }
+
+    /**
+     * Videos of any browse layout, search/grid renderers and the newer lockup
+     * view models alike, deduplicated in document order. Used by the channel
+     * categories, whose grids are reshaped by YouTube fairly often.
+     */
+    fun videosFromAnyLayout(root: JsonNode?): List<VideoItem> {
+        if (root == null) return emptyList()
+        val out = mutableListOf<VideoItem>()
+        val seen = HashSet<String>()
+        for (item in searchResults(root)) {
+            if (seen.add(item.videoId)) out.add(item)
+        }
+        for (item in relatedVideos(root)) {
+            if (seen.add(item.videoId)) out.add(item)
+        }
+        return out
     }
 
     // ===================== watch next (related videos) =====================

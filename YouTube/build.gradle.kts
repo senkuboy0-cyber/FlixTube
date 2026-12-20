@@ -1,4 +1,4 @@
-version = 5
+version = 6
 
 android {
     // The root build sets namespace "com.anime" for every module; override it so the
@@ -8,7 +8,7 @@ android {
 
 cloudstream {
     language = "en"
-    description = "YouTube Provider - search, browse and stream YouTube videos"
+    description = "YouTube Provider - search, browse and stream YouTube videos, with a Muse India category"
     authors = listOf("senkuboy0-cyber")
 
     /**

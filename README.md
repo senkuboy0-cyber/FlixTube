@@ -5,13 +5,37 @@ CloudStream extension repository that adds a YouTube provider.
 ## What it does
 
 - Home page rows built from curated video searches: live streams, trailers, full
-  movies, music, clips, anime and web series.
+  movies, music, clips, anime and web series - every row paginated.
+- A **Muse India** category that lists the videos tab of the channel
+  (@museindiachannel). The channel is geo-locked to India: with an India proxy
+  configured the listing and its playback flow through it, without one the
+  category falls back to the channel RSS feed (latest 15 videos, which is never
+  geo-blocked).
 - Full paginated video search.
 - Video details with description, channel thumbnail, duration and related videos.
 - Playback through the YouTube InnerTube API using device client profiles:
   - progressive MP4 streams issued for the Android VR client
   - adaptive HLS streams (144p up to 4K) issued for the iOS client
+- A small localhost server inside the plugin (see `HlsProxy.kt`) that serves the
+  HLS playback: every fixed quality is offered as a "mini master" with its audio
+  rendition attached, because the raw variant playlists YouTube issues are
+  video-only and play without sound. Segments stream through unchanged, so the
+  server only ever touches playlists.
 - Closed captions of the video served as WebVTT subtitles.
+
+## India proxy (Muse India category)
+
+Set the address of an HTTP proxy with an Indian exit IP in `HlsProxy.kt`:
+
+```kotlin
+@Volatile
+var indiaProxyUrl: String? = null   // e.g. "http://user:pass@india-host:8080"
+```
+
+When it is set, the Muse India category (listing, continuation pages, player
+requests, HLS playlists and media segments) is fetched through that proxy. When
+it is null the category still works for users whose own network can see the
+channel, and elsewhere falls back to the RSS list.
 
 ## Install in CloudStream
 

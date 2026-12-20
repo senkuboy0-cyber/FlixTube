@@ -6,6 +6,8 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
@@ -425,7 +427,8 @@ object InnerTubeClient {
      * declare the embed page they play in; the dedicated-host profiles reject both
      * extras, so they are left off there.
      */
-    suspend fun player(videoId: String, client: Client): JsonNode? {
+    /** Body every player request carries, desktop host or dedicated one. */
+    private fun playerBody(videoId: String, client: Client): Map<String, Any> {
         val body = linkedMapOf<String, Any>(
             "videoId" to videoId,
             "contentCheckOk" to true,
@@ -438,8 +441,11 @@ object InnerTubeClient {
                 "contentPlaybackContext" to linkedMapOf("html5Preference" to "HTML5_PREF_WANTS"),
             )
         }
-        return post("player", client, body)
+        return body
     }
+
+    suspend fun player(videoId: String, client: Client): JsonNode? =
+        post("player", client, playerBody(videoId, client))
 
     /** Video search. [params] selects a filter, for example videos only or live only. */
     suspend fun search(query: String, params: String?): JsonNode? {
@@ -455,4 +461,95 @@ object InnerTubeClient {
     /** Watch-next feed of [videoId]: the related videos shelf and the upload date. */
     suspend fun next(videoId: String): JsonNode? =
         post("next", WEB, linkedMapOf("videoId" to videoId))
+
+    /** Channel browse. [params] selects a tab, e.g. the videos tab of the channel. */
+    suspend fun browse(browseId: String, params: String?): JsonNode? {
+        val body = linkedMapOf<String, Any>("browseId" to browseId)
+        if (!params.isNullOrBlank()) body["params"] = params
+        return post("browse", WEB, body)
+    }
+
+    /** Next page of a channel browse, addressed by the continuation token of the last page. */
+    suspend fun browseContinuation(token: String): JsonNode? =
+        post("browse", WEB, linkedMapOf("continuation" to token))
+
+    // ===================== geo proxy (Muse India) =====================
+
+    /**
+     * Same endpoints, but carried over the upstream proxy configured in
+     * [HlsProxy.indiaProxyUrl]. The videos tab, the uploads playlist and the
+     * player answers of geo-locked channels (Muse India) only exist for Indian
+     * networks; when no proxy is configured these fall back to the direct
+     * client, which keeps working for users already inside the allowed region.
+     */
+
+    private suspend fun postWithClient(endpoint: String, client: Client, body: Map<String, Any>, ok: OkHttpClient): JsonNode? {
+        val origin = client.origin()
+        val payload = linkedMapOf<String, Any>("context" to client.context())
+        payload.putAll(body)
+        val json = mapper.writeValueAsString(payload)
+        return try {
+            val builder = Request.Builder()
+                .url("$origin/youtubei/v1/$endpoint?prettyPrint=false")
+                .post(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            for ((k, v) in headers(client)) builder.header(k, v)
+            ok.newCall(builder.build()).execute().use { res ->
+                if (!res.isSuccessful) return null
+                val text = res.body?.string() ?: return null
+                val root = mapper.readTree(text)
+                rememberVisitor(root)
+                root
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Channel browse through the India proxy, for the geo-locked category. */
+    suspend fun browseViaIndia(browseId: String, params: String?): JsonNode? {
+        val body = linkedMapOf<String, Any>("browseId" to browseId)
+        if (!params.isNullOrBlank()) body["params"] = params
+        return postWithClient("browse", WEB, body, HlsProxy.indiaClient())
+    }
+
+    /** Channel browse continuation through the India proxy. */
+    suspend fun browseContinuationViaIndia(token: String): JsonNode? =
+        postWithClient("browse", WEB, linkedMapOf("continuation" to token), HlsProxy.indiaClient())
+
+    /** One player response of [videoId] through the India proxy. */
+    suspend fun playerIndia(videoId: String, client: Client): JsonNode? =
+        postWithClient("player", client, playerBody(videoId, client), HlsProxy.indiaClient())
+
+    private const val INDIA_CACHE_MS = 10 * 60 * 1000L
+    private const val INDIA_CACHE_SIZE = 8
+    private val indiaCache = LinkedHashMap<String, PlayerResult>()
+
+    /**
+     * Player response of the first identity that allows [videoId] under the India
+     * proxy, cached on its own so the geo path never mixes with the direct one.
+     */
+    suspend fun playablePlayerIndia(videoId: String): PlayerResult? {
+        synchronized(indiaCache) {
+            val hit = indiaCache[videoId]
+            if (hit != null) {
+                if (System.currentTimeMillis() - hit.fetchedAtMs < INDIA_CACHE_MS) return hit
+                indiaCache.remove(videoId)
+            }
+        }
+        ensureVisitorData()
+        for (client in playbackClients) {
+            val response = playerIndia(videoId, client) ?: continue
+            if (YouTubeParsing.playabilityStatus(response) != "OK") continue
+            if (!hasUsableStreams(response)) continue
+            val result = PlayerResult(response, client, System.currentTimeMillis())
+            synchronized(indiaCache) {
+                indiaCache[videoId] = result
+                while (indiaCache.size > INDIA_CACHE_SIZE) {
+                    indiaCache.remove(indiaCache.keys.first())
+                }
+            }
+            return result
+        }
+        return null
+    }
 }
