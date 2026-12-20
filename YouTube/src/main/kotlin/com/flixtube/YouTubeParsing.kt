@@ -46,6 +46,20 @@ object YouTubeParsing {
         return text(best, "url")
     }
 
+    /**
+     * Largest image of a {"image":{"sources":[{url,width,height}]}} block, the shape
+     * used by the thumbnail view models of the watch-next feed.
+     */
+    fun largestSource(node: JsonNode?): String? {
+        val list = node?.path("image")?.path("sources") ?: return null
+        if (!list.isArray || list.size() == 0) return null
+        var best: JsonNode = list[0]
+        for (i in 1 until list.size()) {
+            if (list[i].path("width").asInt(0) > best.path("width").asInt(0)) best = list[i]
+        }
+        return text(best, "url")
+    }
+
     // ===================== tree walking =====================
 
     /**
@@ -114,6 +128,33 @@ object YouTubeParsing {
 
     // ===================== watch next (related videos) =====================
 
+    /**
+     * Approximate upload year of the video a watch-next response was fetched for.
+     * The feed carries the absolute date ("Oct 24, 2009") and a relative one
+     * ("17 years ago"); the absolute date wins when both are present.
+     */
+    fun publishYear(root: JsonNode?, currentYear: Int): Int? {
+        if (root == null) return null
+        val dates = mutableListOf<JsonNode>()
+        collect(root, "dateText", dates)
+        for (d in dates) {
+            val label = text(d, "simpleText") ?: continue
+            val m = Regex("(\\d{4})").find(label) ?: continue
+            val year = m.groupValues[1].toIntOrNull() ?: continue
+            if (year in 1900..currentYear) return year
+        }
+        val relatives = mutableListOf<JsonNode>()
+        collect(root, "relativeDateText", relatives)
+        for (r in relatives) {
+            val label = text(r, "simpleText") ?: continue
+            val m = Regex("(\\d+)\\s+year").find(label) ?: continue
+            val ago = m.groupValues[1].toIntOrNull() ?: continue
+            val year = currentYear - ago
+            if (year in 1900..currentYear) return year
+        }
+        return null
+    }
+
     /** Related videos of the watch-next feed, built from the lockup view models. */
     fun relatedVideos(root: JsonNode?): List<VideoItem> {
         if (root == null) return emptyList()
@@ -150,7 +191,7 @@ object YouTubeParsing {
                     lengthLabel = lockupDuration(lk),
                     viewsLabel = views,
                     publishedLabel = null,
-                    thumbnail = largestThumbnail(lk.path("contentImage").path("thumbnailViewModel"), "image"),
+                    thumbnail = largestSource(lk.path("contentImage").path("thumbnailViewModel")),
                     isLive = lk.toString().contains("LIVE"),
                 )
             )

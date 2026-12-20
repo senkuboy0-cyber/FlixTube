@@ -11,13 +11,16 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
  *
  * The whole provider speaks to the InnerTube API that the YouTube apps themselves use:
  * search lists videos, the player endpoint resolves a video id into stream URLs and the
- * watch-next endpoint supplies related titles. The home page is a set of curated video
- * searches (live now, trailers, full movies, music and so on) because the signed-out
- * home feed returns no items to anonymous API clients.
+ * watch-next endpoint supplies the upload date plus related titles. The home page is a
+ * set of curated video searches (live now, trailers, full movies, music and so on)
+ * because the signed-out home feed returns no items to anonymous API clients.
  *
  * Streams come in two flavours and both are offered:
  *  - progressive MP4 URLs issued for a device client (small but direct)
  *  - an adaptive HLS manifest issued for the iOS client (every quality up to 4K)
+ *
+ * The player response collected while opening a video is cached for a few minutes, so
+ * pressing play reuses it instead of firing the same burst of requests again.
  *
  * Subtitles are the caption tracks of the player response converted to WebVTT on the fly.
  */
@@ -37,6 +40,9 @@ class YouTubeProvider : MainAPI() {
         private const val FILTER_LIVE = "EgJAAQ=="
 
         fun watchUrl(videoId: String) = "https://www.youtube.com/watch?v=$videoId"
+
+        /** Direct thumbnail that always resolves, whatever the feed omitted. */
+        fun fallbackPoster(videoId: String) = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
 
         /**
          * Extracts an 11 character video id from any YouTube URL shape:
@@ -83,7 +89,11 @@ class YouTubeProvider : MainAPI() {
 
     private fun rowKey(row: Row): String = "${row.title}|${row.query}|${row.params ?: ""}"
 
-    override val mainPage = mainPageOf(*rows.map { it.title to rowKey(it) }.toTypedArray())
+    /**
+     * mainPageOf takes pairs of (data, name): the first element is handed back as
+     * request.data, the second is the row title shown in the app.
+     */
+    override val mainPage = mainPageOf(*rows.map { rowKey(it) to it.title }.toTypedArray())
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (page > 1) return newHomePageResponse(emptyList(), false)
@@ -164,7 +174,7 @@ class YouTubeProvider : MainAPI() {
             url = watchUrl(videoId),
             type = TvType.Movie,
         ) {
-            this.posterUrl = thumbnail
+            this.posterUrl = thumbnail ?: fallbackPoster(videoId)
             this.year = yearFromPublished(publishedLabel)
         }
     }
@@ -173,7 +183,8 @@ class YouTubeProvider : MainAPI() {
     private fun yearFromPublished(label: String?): Int? {
         val m = Regex("""(\d+)\s+year""").find(label.orEmpty()) ?: return null
         val ago = m.groupValues[1].toIntOrNull() ?: return null
-        return java.time.LocalDate.now().year - ago
+        val now = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+        return (now - ago).takeIf { it in 1900..now }
     }
 
     // ===================== details =====================
@@ -181,14 +192,17 @@ class YouTubeProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         return try {
             val videoId = videoIdOf(url) ?: return null
-            val playerResponse = playablePlayer(videoId) ?: return null
+            // The response is cached by the client, loadLinks() will reuse it for playback.
+            val playerResponse = InnerTubeClient.playablePlayer(videoId)?.playerResponse ?: return null
             val details = playerResponse.path("videoDetails")
             val title = YouTubeParsing.text(details, "title") ?: return null
 
             val poster = YouTubeParsing.largestThumbnail(details, "thumbnail")
-                ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                ?: fallbackPoster(videoId)
             val lengthSeconds = YouTubeParsing.text(details, "lengthSeconds")?.toLongOrNull()
-            val keywords = stringList(details.path("keywords"))
+
+            // One watch-next call provides both the upload date and the related shelf.
+            val nextRoot = InnerTubeClient.next(videoId)
 
             newMovieLoadResponse(
                 name = title,
@@ -200,40 +214,25 @@ class YouTubeProvider : MainAPI() {
                 this.backgroundPosterUrl = poster
                 this.plot = YouTubeParsing.text(details, "shortDescription")
                 this.duration = lengthSeconds?.let { (it / 60).toInt() }
-                this.tags = keywords
-                this.recommendations = relatedOf(videoId)
+                this.year = YouTubeParsing.publishYear(nextRoot, currentYear())
+                this.recommendations = relatedOf(videoId, nextRoot)
             }
         } catch (e: Exception) {
             null
         }
     }
 
-    /** Player response of the first device client that is allowed to play [videoId]. */
-    private suspend fun playablePlayer(videoId: String): JsonNode? {
-        for (client in InnerTubeClient.playbackClients) {
-            val playerResponse = InnerTubeClient.player(videoId, client) ?: continue
-            if (YouTubeParsing.playabilityStatus(playerResponse) == "OK") return playerResponse
-        }
-        return null
-    }
+    private fun currentYear(): Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
 
     /** Related videos from the watch-next feed, as CloudStream search responses. */
-    private suspend fun relatedOf(videoId: String): List<SearchResponse> {
+    private fun relatedOf(videoId: String, nextRoot: JsonNode?): List<SearchResponse> {
         return try {
-            YouTubeParsing.relatedVideos(InnerTubeClient.next(videoId))
+            YouTubeParsing.relatedVideos(nextRoot)
                 .filter { it.videoId != videoId }
                 .mapNotNull { it.toSearchResponse() }
         } catch (e: Exception) {
             emptyList()
         }
-    }
-
-    private fun stringList(node: JsonNode?): List<String>? {
-        if (node == null || !node.isArray) return null
-        val out = node.mapNotNull { item ->
-            if (item.isTextual) item.asText().trim().takeIf { it.isNotEmpty() } else null
-        }
-        return out.takeIf { it.isNotEmpty() }
     }
 
     // ===================== links =====================
@@ -268,6 +267,13 @@ class YouTubeProvider : MainAPI() {
         }
     }
 
+    /** Accumulator shared by every client loop of one loadLinks call. */
+    private class Streams {
+        val seen = HashSet<String>()
+        var subsDone = false
+        var any = false
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -277,73 +283,88 @@ class YouTubeProvider : MainAPI() {
         return try {
             // data = the bare video id from load()
             val videoId = videoIdOf(data) ?: return false
-            val seen = HashSet<String>()
-            var subsDone = false
-            var any = false
+            val acc = Streams()
 
-            // Every client that can play the video contributes its streams; a client
-            // blocked by YouTube's bot check simply adds nothing.
-            for (client in InnerTubeClient.playbackClients) {
-                val playerResponse = InnerTubeClient.player(videoId, client) ?: continue
-                if (YouTubeParsing.playabilityStatus(playerResponse) != "OK") continue
-                val streaming = playerResponse.path("streamingData")
-                if (streaming.isMissingNode || streaming.isNull) continue
-
-                // Caption tracks are identical on every client; convert once to WebVTT.
-                if (!subsDone) {
-                    val tracks = YouTubeParsing.captionTracks(playerResponse)
-                    for (track in tracks) {
-                        val label = if (track.autoGenerated) "${track.name} (auto)" else track.name
-                        subtitleCallback.invoke(newSubtitleFile(lang = label, url = track.vttUrl()))
-                    }
-                    if (tracks.isNotEmpty()) subsDone = true
-                }
-
-                // Progressive streams: audio and video muxed in one file.
-                val formats = streaming.path("formats")
-                if (formats.isArray) {
-                    for (format in formats) {
-                        val url = YouTubeParsing.text(format, "url") ?: continue
-                        val mime = YouTubeParsing.text(format, "mimeType") ?: continue
-                        if (!mime.contains("video/")) continue
-                        val quality = formatQuality(format)
-                        if (!seen.add("muxed|$quality")) continue
-                        callback.invoke(
-                            newExtractorLink(
-                                source = name,
-                                name = name,
-                                url = url,
-                                type = ExtractorLinkType.VIDEO,
-                            ) {
-                                this.headers = InnerTubeClient.linkHeaders(client)
-                                this.quality = quality
-                            }
-                        )
-                        any = true
-                    }
-                }
-
-                // Adaptive HLS manifest: all qualities in one link, player picks the band.
-                val hls = YouTubeParsing.text(streaming, "hlsManifestUrl")
-                if (hls != null && seen.add("hls|$hls")) {
-                    val quality = hlsQuality(hls, client)
-                    callback.invoke(
-                        newExtractorLink(
-                            source = name,
-                            name = "$name Auto",
-                            url = hls,
-                            type = ExtractorLinkType.M3U8,
-                        ) {
-                            this.headers = InnerTubeClient.linkHeaders(client)
-                            this.quality = quality
-                        }
-                    )
-                    any = true
+            // The response cached while opening the video is used first, so pressing
+            // play does not hit the player endpoint again with the same identity.
+            val cached = InnerTubeClient.playablePlayer(videoId)
+            if (cached != null) {
+                emitStreams(cached.playerResponse, cached.client, acc, subtitleCallback, callback)
+                // The remaining identities are asked for their extra streams (the iOS
+                // HLS manifest in particular covers every quality up to 4K).
+                for (client in InnerTubeClient.remainingClients(cached.client)) {
+                    val playerResponse = InnerTubeClient.player(videoId, client) ?: continue
+                    if (YouTubeParsing.playabilityStatus(playerResponse) != "OK") continue
+                    emitStreams(playerResponse, client, acc, subtitleCallback, callback)
                 }
             }
-            any
+            acc.any
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /** Emits every stream one player response carries: captions, muxed files and HLS. */
+    private suspend fun emitStreams(
+        playerResponse: JsonNode,
+        client: InnerTubeClient.Client,
+        acc: Streams,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val streaming = playerResponse.path("streamingData")
+        if (streaming.isMissingNode || streaming.isNull) return
+
+        // Caption tracks are identical on every client; convert once to WebVTT.
+        if (!acc.subsDone) {
+            val tracks = YouTubeParsing.captionTracks(playerResponse)
+            for (track in tracks) {
+                val label = if (track.autoGenerated) "${track.name} (auto)" else track.name
+                subtitleCallback.invoke(newSubtitleFile(lang = label, url = track.vttUrl()))
+            }
+            if (tracks.isNotEmpty()) acc.subsDone = true
+        }
+
+        // Progressive streams: audio and video muxed in one file.
+        val formats = streaming.path("formats")
+        if (formats.isArray) {
+            for (format in formats) {
+                val url = YouTubeParsing.text(format, "url") ?: continue
+                val mime = YouTubeParsing.text(format, "mimeType") ?: continue
+                if (!mime.contains("video/")) continue
+                val quality = formatQuality(format)
+                if (!acc.seen.add("muxed|$quality")) continue
+                callback.invoke(
+                    newExtractorLink(
+                        source = name,
+                        name = name,
+                        url = url,
+                        type = ExtractorLinkType.VIDEO,
+                    ) {
+                        this.headers = InnerTubeClient.linkHeaders(client)
+                        this.quality = quality
+                    }
+                )
+                acc.any = true
+            }
+        }
+
+        // Adaptive HLS manifest: all qualities in one link, player picks the band.
+        val hls = YouTubeParsing.text(streaming, "hlsManifestUrl")
+        if (hls != null && acc.seen.add("hls|$hls")) {
+            val quality = hlsQuality(hls, client)
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "$name Auto",
+                    url = hls,
+                    type = ExtractorLinkType.M3U8,
+                ) {
+                    this.headers = InnerTubeClient.linkHeaders(client)
+                    this.quality = quality
+                }
+            )
+            acc.any = true
         }
     }
 }
