@@ -2,34 +2,24 @@ package com.flixtube
 
 import java.io.InputStream
 import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.URI
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
-import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /**
  * A tiny localhost HTTP server that fixes and relays YouTube HLS playback.
  *
- * Two jobs:
- *
- *  1. Audio fix. A demuxed master manifest (the iOS style answer) lists every
- *     quality as a video-only variant playlist; the audio lives in separate
- *     #EXT-X-MEDIA groups that only the master references. A variant URL played
- *     on its own therefore has no sound. This server serves each pinned quality
- *     as a "mini master" (one video variant plus its audio group) and a full
- *     rewritten master, so every link the provider emits plays with audio.
- *
- *  2. Geo relay. When a session is marked geo, every request it serves - the
- *     master, the variant playlists, the media segments - is fetched through
- *     the upstream India proxy instead of directly. That keeps the whole
- *     playback consistent with the IP the player response was issued for.
+ * A demuxed master manifest (the iOS style answer) lists every quality as a
+ * video-only variant playlist; the audio lives in separate #EXT-X-MEDIA groups
+ * that only the master references. A variant URL played on its own therefore
+ * has no sound. This server serves each pinned quality as a "mini master"
+ * (one video variant plus its audio group) and a full rewritten master, so
+ * every link the provider emits plays with audio.
  *
  * The provider registers a session per playback and hands out links like
  * http://127.0.0.1:<port>/<sid>/master.m3u8. CloudStream allows cleartext
@@ -38,207 +28,21 @@ import okhttp3.Request
  */
 object HlsProxy {
 
-    /**
-     * Upstream proxy used for geo-locked content, e.g. the Muse India
-     * category. Format: "http://host:port" or "http://user:pass@host:port".
-     * Null or blank = no explicit proxy; the free pool below then supplies one.
-     */
-    @Volatile
-    var indiaProxyUrl: String? = null
-
-    /** True when an explicit proxy is set or the free pool has a verified one. */
-    fun indiaProxyConfigured(): Boolean {
-        indiaProxyUrl?.takeIf { it.isNotBlank() }?.let { return true }
-        maybePrefetchPool()
-        synchronized(poolLock) { return poolVerified.isNotEmpty() }
-    }
-
     // ===================== http clients =====================
 
-    private val directClient: OkHttpClient by lazy { buildClient(null) }
+    private val directClient: OkHttpClient by lazy { buildClient() }
 
-    @Volatile
-    private var indiaClientCache: Pair<String, OkHttpClient>? = null
-
-    /** An OkHttp client bound to the configured India proxy (or a direct one). */
-    fun indiaClient(): OkHttpClient {
-        val url = indiaProxyUrl ?: pooledIndiaProxy() ?: return directClient
-        indiaClientCache?.let { if (it.first == url) return it.second }
-        synchronized(this) {
-            indiaClientCache?.let { if (it.first == url) return it.second }
-            val built = buildClient(url)
-            indiaClientCache = url to built
-            return built
-        }
-    }
-
-    private fun buildClient(proxyUrl: String?): OkHttpClient {
-        val builder = OkHttpClient.Builder()
+    private fun buildClient(): OkHttpClient {
+        return OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-        if (proxyUrl != null) {
-            try {
-                val uri = URI(proxyUrl.trim())
-                val port = if (uri.port > 0) uri.port else 80
-                builder.proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(uri.host, port)))
-                val info = uri.userInfo
-                if (info != null) {
-                    val idx = info.indexOf(':')
-                    val user = if (idx >= 0) info.substring(0, idx) else info
-                    val pass = if (idx >= 0) info.substring(idx + 1) else ""
-                    builder.proxyAuthenticator { _, response ->
-                        response.request.newBuilder()
-                            .header("Proxy-Authorization", Credentials.basic(user, pass))
-                            .build()
-                    }
-                }
-            } catch (e: Exception) {
-                // a malformed proxy address falls back to direct requests
-            }
-        }
-        return builder.build()
-    }
-
-    // ===================== free proxy pool =====================
-
-    /**
-     * Fresh India proxies from free-proxy-list.net. The site rotates its
-     * freshest proxies every minute; the pool re-scrapes when stale, verifies
-     * every candidate against YouTube and records the country YouTube itself
-     * assigns to the exit IP. An IN exit wins; cloud ranges that verify fine
-     * but end up classified non-India cannot unlock the geo wall and are only
-     * used as a relay fallback. Candidates are checked on a background thread
-     * so home page loading never waits on them.
-     */
-
-    private const val FPL_INDIA_URL = "https://free-proxy-list.net/india-proxy.html"
-    private const val FPL_URL = "https://free-proxy-list.net/"
-    private const val FPL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
-    private const val POOL_TTL_MS = 90_000L
-
-    private val poolLock = Object()
-    private var poolFetchedAt = 0L
-    private val poolVerified = mutableListOf<Pair<String, String?>>() // addr to YouTube country
-    private val poolDead = HashSet<String>()
-
-    @Volatile
-    private var poolPrefetching = false
-
-    private fun maybePrefetchPool() {
-        if (indiaProxyUrl != null) return
-        synchronized(poolLock) {
-            if (poolPrefetching) return
-            if (System.currentTimeMillis() - poolFetchedAt <= POOL_TTL_MS) return
-            poolPrefetching = true
-        }
-        thread(name = "FlixTubeProxyPool", isDaemon = true) {
-            try {
-                refreshPool()
-            } catch (e: Exception) {
-                // a failed scrape just leaves the pool empty for this cycle
-            } finally {
-                synchronized(poolLock) { poolPrefetching = false }
-            }
-        }
-    }
-
-    private fun refreshPool() {
-        val addrs = scrapePool().filter { addr ->
-            synchronized(poolLock) { addr !in poolDead }
-        }
-        val verifiedNow = mutableListOf<Pair<String, String?>>()
-        for (addr in addrs) {
-            if (!verifyProxy(addr)) {
-                synchronized(poolLock) { poolDead.add(addr) }
-                continue
-            }
-            val country = ytCountry(addr)
-            verifiedNow.add(addr to country)
-            if (country == "IN") break // good enough, stop verifying
-        }
-        synchronized(poolLock) {
-            poolFetchedAt = System.currentTimeMillis()
-            poolVerified.clear()
-            poolVerified.addAll(verifiedNow)
-        }
-    }
-
-    /** The pool's pick: an IN exit first, then any verified non-US relay. */
-    private fun pooledIndiaProxy(): String? {
-        synchronized(poolLock) {
-            poolVerified.firstOrNull { it.second == "IN" }?.let { return "http://" + it.first }
-            poolVerified.firstOrNull { it.second != "US" }?.let { return "http://" + it.first }
-            return null
-        }
-    }
-
-    /** India entries of the freshest batches on both free-proxy-list pages. */
-    private fun scrapePool(): List<String> {
-        val found = LinkedHashSet<String>()
-        for (url in listOf(FPL_INDIA_URL, FPL_URL)) {
-            val body = try {
-                directClient.newCall(
-                    Request.Builder().url(url).header("User-Agent", FPL_UA).build()
-                ).execute().use { res ->
-                    if (!res.isSuccessful) null else res.body?.string()
-                }
-            } catch (e: Exception) {
-                null
-            } ?: continue
-            for (m in Regex("<tr><td class='hd-ip'>([\\d.]+:\\d+)</td><td>([A-Z]{2})</td>").findAll(body)) {
-                if (m.groupValues[2] == "IN") found.add(m.groupValues[1])
-            }
-            for (m in Regex("<tr><td class='hd-ip'>([\\d.]+:\\d+)</td><td>(?:HTTP|HTTPS|SOCKS[45]?)</td>").findAll(body)) {
-                found.add(m.groupValues[1])
-            }
-        }
-        return found.toList()
-    }
-
-    private fun verifyProxy(addr: String): Boolean {
-        return try {
-            val client = buildClient("http://$addr").newBuilder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(8, TimeUnit.SECONDS)
-                .build()
-            val req = Request.Builder()
-                .url("https://www.youtube.com/robots.txt")
-                .header("User-Agent", FPL_UA)
-                .header("Accept-Encoding", "identity")
-                .build()
-            client.newCall(req).execute().use { res -> res.isSuccessful }
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    /** The country code YouTube stamps on its own homepage for this exit IP. */
-    private fun ytCountry(addr: String): String? {
-        return try {
-            val client = buildClient("http://$addr").newBuilder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(10, TimeUnit.SECONDS)
-                .build()
-            val req = Request.Builder()
-                .url("https://www.youtube.com/?hl=en&gl=US")
-                .header("User-Agent", FPL_UA)
-                .header("Accept-Encoding", "identity")
-                .build()
-            client.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return null
-                val body = res.body?.string() ?: return null
-                Regex("id=\"country-code\"[^>]*>([A-Z]{2})<").find(body)?.groupValues?.get(1)
-                    ?: Regex("\"countryCode\":\\s*\"([A-Z]{2})\"").find(body)?.groupValues?.get(1)
-            }
-        } catch (e: Exception) {
-            null
-        }
+            .build()
     }
 
     // ===================== session registry =====================
 
-    class Session(val id: String, val src: String, val ua: String, val viaIndia: Boolean) {
+    class Session(val id: String, val src: String, val ua: String) {
         val lock = Object()
         var masterBody: String? = null
         var masterAt: Long = 0
@@ -285,11 +89,11 @@ object HlsProxy {
      * Returns null only when no local port could be bound, in which case the
      * provider falls back to raw links.
      */
-    fun register(src: String, ua: String, viaIndia: Boolean): Handle? {
+    fun register(src: String, ua: String): Handle? {
         val port = start()
         if (port == 0) return null
         val id = "s" + idCounter.incrementAndGet().toString(36)
-        val session = Session(id, src, ua, viaIndia)
+        val session = Session(id, src, ua)
         synchronized(sessions) {
             sessions[id] = session
             while (sessions.size > MAX_SESSIONS) {
@@ -502,7 +306,6 @@ object HlsProxy {
      * proxy) or any media bytes, with the identity the session was issued for.
      */
     private fun serveMedia(sock: Socket, session: Session, target: String, range: String?) {
-        val client = if (session.viaIndia) indiaClient() else directClient
         val builder = Request.Builder()
             .url(target)
             .header("User-Agent", session.ua)
@@ -510,7 +313,7 @@ object HlsProxy {
             .header("Accept-Encoding", "identity")
         if (range != null) builder.header("Range", range)
         try {
-            client.newCall(builder.build()).execute().use { res ->
+            directClient.newCall(builder.build()).execute().use { res ->
                 if (!res.isSuccessful) {
                     val bytes = res.body?.bytes() ?: ByteArray(0)
                     respond(sock, res.code, res.header("Content-Type") ?: "text/plain", bytes)
@@ -559,7 +362,6 @@ object HlsProxy {
         synchronized(session.lock) {
             val now = System.currentTimeMillis()
             if (session.masterBody == null || now - session.masterAt > MASTER_TTL_MS) {
-                val client = if (session.viaIndia) indiaClient() else directClient
                 val request = Request.Builder()
                     .url(session.src)
                     .header("User-Agent", session.ua)
@@ -567,7 +369,7 @@ object HlsProxy {
                     .header("Accept-Encoding", "identity")
                     .build()
                 try {
-                    client.newCall(request).execute().use { res ->
+                    directClient.newCall(request).execute().use { res ->
                         if (!res.isSuccessful) return null
                         val text = res.body?.string() ?: return null
                         session.masterBody = text

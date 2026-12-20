@@ -82,22 +82,9 @@ class YouTubeProvider : MainAPI() {
     // ===================== home page =====================
 
     /**
-     * One home page row: either a curated search (query + optional filter) or a
-     * channel category (channelId), which lists the videos tab of that channel.
+     * One home page row: a curated search with its query and optional filter.
      */
-    private class Row(val title: String, val query: String, val params: String?, val channelId: String? = null)
-
-    /**
-     * Muse India (@museindiachannel) is geo-locked: its videos tab, uploads
-     * playlist and the videos themselves only exist for Indian networks. When
-     * HlsProxy.indiaProxyUrl names an upstream proxy, listing and playback for
-     * this category flow through it; without one the category falls back to the
-     * channel RSS feed (latest 15 videos, never geo-blocked).
-     */
-    private val MUSE_INDIA_CHANNEL = "UCYYhAzgWuxPauRXdPpLAX3Q"
-
-    /** InnerTube browse params of the Videos tab of a channel (newest first). */
-    private val PARAMS_VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
+    private class Row(val title: String, val query: String, val params: String?)
 
     private val rows = listOf(
         Row("Live Now", "", FILTER_LIVE),
@@ -108,11 +95,10 @@ class YouTubeProvider : MainAPI() {
         Row("Movie Clips", "best movie scene", FILTER_VIDEOS),
         Row("Anime Episodes", "anime full episode", FILTER_VIDEOS),
         Row("Web Series", "web series full episode", FILTER_VIDEOS),
-        Row("Muse India", "", null, MUSE_INDIA_CHANNEL),
     )
 
     private fun rowKey(row: Row): String =
-        "${row.title}|${row.query}|${row.params ?: ""}|${row.channelId ?: ""}"
+        "${row.title}|${row.query}|${row.params ?: ""}"
 
     /**
      * mainPageOf takes pairs of (data, name): the first element is handed back as
@@ -121,18 +107,13 @@ class YouTubeProvider : MainAPI() {
     override val mainPage = mainPageOf(*rows.map { rowKey(it) to it.title }.toTypedArray())
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // data = "title|query|params|channelId"
+        // data = "title|query|params"
         val parts = request.data.split('|')
         val title = parts.getOrNull(0) ?: request.name
         val query = parts.getOrNull(1).orEmpty()
         val params = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
-        val channelId = parts.getOrNull(3)?.takeIf { it.isNotBlank() }
         return try {
-            val items = if (channelId != null) {
-                channelPageItems(request.data, channelId, page)
-            } else {
-                searchRowItems(request.data, query, params, page)
-            }
+            val items = searchRowItems(request.data, query, params, page)
             if (items.isEmpty()) {
                 newHomePageResponse(emptyList(), false)
             } else {
@@ -159,64 +140,6 @@ class YouTubeProvider : MainAPI() {
         return YouTubeParsing.searchResults(root).mapNotNull { it.toSearchResponse() }
     }
 
-    /**
-     * One page of a channel category: the videos tab of the channel. Geo-locked
-     * channels are read through the India proxy when one is configured, and fall
-     * back to the RSS feed (latest 15 videos, no pagination) when the listing
-     * comes back empty without one.
-     */
-    private suspend fun channelPageItems(key: String, channelId: String, page: Int): List<SearchResponse> {
-        if (page == 1) {
-            val first = if (HlsProxy.indiaProxyConfigured()) {
-                InnerTubeClient.browseViaIndia(channelId, PARAMS_VIDEOS_TAB)
-                    ?: InnerTubeClient.browse(channelId, PARAMS_VIDEOS_TAB)
-            } else {
-                InnerTubeClient.browse(channelId, PARAMS_VIDEOS_TAB)
-            }
-            rememberHomeContinuation(key, 1, first)
-            val items = YouTubeParsing.videosFromAnyLayout(first)
-            if (items.isNotEmpty()) return items.mapNotNull { it.toSearchResponse(museCategory = true) }
-            return rssVideos(channelId).mapNotNull { it.toSearchResponse(museCategory = true) }
-        }
-        val token = HomeContinuations.take(key, page) ?: return emptyList()
-        val next = if (HlsProxy.indiaProxyConfigured()) {
-            InnerTubeClient.browseContinuationViaIndia(token)
-                ?: InnerTubeClient.browseContinuation(token)
-        } else {
-            InnerTubeClient.browseContinuation(token)
-        }
-        rememberHomeContinuation(key, page, next)
-        return YouTubeParsing.videosFromAnyLayout(next).mapNotNull { it.toSearchResponse(museCategory = true) }
-    }
-
-    /** Latest uploads of a channel from its RSS feed; 15 entries, never geo-blocked. */
-    private suspend fun rssVideos(channelId: String): List<VideoItem> {
-        return try {
-            val res = app.get(
-                "https://www.youtube.com/feeds/videos.xml?channel_id=$channelId",
-                headers = mapOf("User-Agent" to InnerTubeClient.webUserAgent()),
-            )
-            if (!res.isSuccessful) return emptyList()
-            val body = res.text
-            val ids = Regex("<yt:videoId>([^<]+)</yt:videoId>").findAll(body).map { it.groupValues[1] }.toList()
-            val titles = Regex("<media:title>([^<]+)</media:title>").findAll(body).map { it.groupValues[1] }.toList()
-            ids.mapIndexed { i, id ->
-                VideoItem(
-                    videoId = id,
-                    title = titles.getOrNull(i)?.replace("&amp;", "&") ?: id,
-                    author = "Muse India",
-                    lengthLabel = null,
-                    viewsLabel = null,
-                    publishedLabel = null,
-                    thumbnail = fallbackPoster(id),
-                    isLive = false,
-                )
-            }
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
-
     /** Stores the continuation token found in a home page response, if any. */
     private fun rememberHomeContinuation(key: String, page: Int, root: JsonNode?) {
         val token = YouTubeParsing.searchContinuationToken(root)
@@ -230,7 +153,7 @@ class YouTubeProvider : MainAPI() {
     /**
      * Continuation tokens are single use and chain page to page, so the token
      * handed out for page N is exactly the one returned by the page N-1 request.
-     * Search rows and channel categories each carry their own chain.
+     * Search rows each carry their own chain.
      */
     private object HomeContinuations {
         private val tokens = HashMap<String, Pair<Int, String>>()
@@ -307,26 +230,7 @@ class YouTubeProvider : MainAPI() {
         }
     }
 
-    /**
-     * Videos the Muse India category served. Their playback must ride the India
-     * proxy together with the rest of the category, so load() prefixes their
-     * dataUrl and loadLinks() routes the links accordingly.
-     */
-    private val museVideos = object : LinkedHashMap<String, Boolean>(0, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>): Boolean = size > 256
-    }
-
-    private fun markMuse(videoId: String) = synchronized(museVideos) {
-        museVideos[videoId] = true
-        Unit
-    }
-
-    private fun isMuse(videoId: String): Boolean = synchronized(museVideos) {
-        museVideos.containsKey(videoId)
-    }
-
-    private fun VideoItem.toSearchResponse(museCategory: Boolean = false): SearchResponse? {
-        if (museCategory) markMuse(videoId)
+    private fun VideoItem.toSearchResponse(): SearchResponse? {
         return newMovieSearchResponse(
             name = title,
             url = watchUrl(videoId),
@@ -349,17 +253,11 @@ class YouTubeProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val videoId = videoIdOf(url) ?: return null
-        // Muse India videos: listing and playback both ride the India proxy.
-        val viaIndia = isMuse(videoId)
 
         // Preferred path: the player response gives the title, the description and
         // the length in one call, and loadLinks() reuses it for playback.
         try {
-            val playerResponse = if (viaIndia) {
-                InnerTubeClient.playablePlayerIndia(videoId)?.playerResponse
-            } else {
-                InnerTubeClient.playablePlayer(videoId)?.playerResponse
-            }
+            val playerResponse = InnerTubeClient.playablePlayer(videoId)?.playerResponse
             if (playerResponse != null) {
                 val details = playerResponse.path("videoDetails")
                 val title = YouTubeParsing.text(details, "title")
@@ -372,7 +270,7 @@ class YouTubeProvider : MainAPI() {
                         name = title,
                         url = watchUrl(videoId),
                         type = TvType.Movie,
-                        dataUrl = if (viaIndia) "muse|$videoId" else videoId,
+                        dataUrl = videoId,
                     ) {
                         this.posterUrl = poster
                         this.backgroundPosterUrl = poster
@@ -400,7 +298,7 @@ class YouTubeProvider : MainAPI() {
                 name = title,
                 url = watchUrl(videoId),
                 type = TvType.Movie,
-                dataUrl = if (viaIndia) "muse|$videoId" else videoId,
+                dataUrl = videoId,
             ) {
                 this.posterUrl = fallbackPoster(videoId)
                 this.backgroundPosterUrl = fallbackPoster(videoId)
@@ -524,23 +422,17 @@ class YouTubeProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         return try {
-            // data = the bare video id from load(); Muse India entries carry the
-            // "muse|" prefix, so their playback rides the India proxy as well.
-            val viaIndia = data.startsWith("muse|")
-            val videoId = videoIdOf(if (viaIndia) data.removePrefix("muse|") else data) ?: return false
+            // data = the bare video id from load()
+            val videoId = videoIdOf(data) ?: return false
             val acc = Streams()
             val asked = HashSet<String>()
 
             // The response cached while opening the video is used first, so pressing
             // play does not hit the player endpoint again with the same identity.
-            val cached = if (viaIndia) {
-                InnerTubeClient.playablePlayerIndia(videoId)
-            } else {
-                InnerTubeClient.playablePlayer(videoId)
-            }
+            val cached = InnerTubeClient.playablePlayer(videoId)
             if (cached != null) {
                 asked.add(cached.client.name)
-                emitStreams(cached.playerResponse, cached.client, acc, viaIndia, subtitleCallback, callback)
+                emitStreams(cached.playerResponse, cached.client, acc, subtitleCallback, callback)
             }
 
             // The remaining identities are asked one at a time, each only while the
@@ -549,17 +441,13 @@ class YouTubeProvider : MainAPI() {
             // requests and deepen any bot flag. When every identity was just
             // refused for this video, the burst is skipped entirely so the flag
             // is not deepened by hammering.
-            if (!acc.hasHls && (viaIndia || !InnerTubeClient.recentlyFailedAll(videoId))) {
+            if (!acc.hasHls && !InnerTubeClient.recentlyFailedAll(videoId)) {
                 for (client in InnerTubeClient.playbackClients) {
                     if (!asked.add(client.name)) continue
-                    val playerResponse = if (viaIndia) {
-                        InnerTubeClient.playerIndia(videoId, client)
-                    } else {
-                        InnerTubeClient.player(videoId, client)
-                    } ?: continue
+                    val playerResponse = InnerTubeClient.player(videoId, client) ?: continue
                     if (YouTubeParsing.playabilityStatus(playerResponse) != "OK") continue
                     if (!InnerTubeClient.hasUsableStreams(playerResponse)) continue
-                    emitStreams(playerResponse, client, acc, viaIndia, subtitleCallback, callback)
+                    emitStreams(playerResponse, client, acc, subtitleCallback, callback)
                     if (acc.hasHls) break
                 }
             }
@@ -574,7 +462,6 @@ class YouTubeProvider : MainAPI() {
         playerResponse: JsonNode,
         client: InnerTubeClient.Client,
         acc: Streams,
-        viaIndia: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
@@ -582,18 +469,15 @@ class YouTubeProvider : MainAPI() {
         if (streaming.isMissingNode || streaming.isNull) return
 
         val linkHeaders = InnerTubeClient.linkHeaders(client)
-        var handle: HlsProxy.Handle? = null
 
         // Adaptive HLS manifest: served through the local proxy, which attaches the
         // audio rendition to every fixed quality (raw variant playlists are video
-        // only) and, for India sessions, relays the whole tree through the geo
-        // proxy so the player never touches a URL bound to a foreign IP. When the
-        // local server cannot run, the raw links of the old behaviour remain.
+        // only). When the local server cannot run, the raw links of the old
+        // behaviour remain.
         val hls = YouTubeParsing.text(streaming, "hlsManifestUrl")
         if (hls != null && !acc.hasHls) {
-            val registered = HlsProxy.register(hls, client.userAgent, viaIndia)
-            handle = registered
-            if (registered != null && (viaIndia || registered.heights().isNotEmpty())) {
+            val registered = HlsProxy.register(hls, client.userAgent)
+            if (registered != null && registered.heights().isNotEmpty()) {
                 callback.invoke(
                     newExtractorLink(
                         source = name,
@@ -622,7 +506,6 @@ class YouTubeProvider : MainAPI() {
                 acc.hasHls = true
                 acc.any = true
             } else {
-                handle = null
                 val body = try {
                     app.get(hls, headers = linkHeaders).text
                 } catch (e: Exception) {
@@ -662,15 +545,12 @@ class YouTubeProvider : MainAPI() {
         }
 
         // Caption tracks are identical on every client; convert once to WebVTT.
-        // India sessions relay the caption URLs too: the timedtext endpoint is
-        // public, but consistency with the rest of the playback is cheaper here.
         if (!acc.subsDone) {
             try {
                 val tracks = YouTubeParsing.captionTracks(playerResponse)
                 for (track in tracks) {
                     val label = if (track.autoGenerated) "${track.name} (auto)" else track.name
-                    val url = if (viaIndia && handle != null) handle.mediaUrl(track.vttUrl()) else track.vttUrl()
-                    subtitleCallback.invoke(newSubtitleFile(lang = label, url = url))
+                    subtitleCallback.invoke(newSubtitleFile(lang = label, url = track.vttUrl()))
                 }
                 if (tracks.isNotEmpty()) acc.subsDone = true
             } catch (e: Exception) {
@@ -681,8 +561,7 @@ class YouTubeProvider : MainAPI() {
         // Progressive streams: audio and video muxed in one file. Formats without
         // audio (the adaptive ones) are skipped: a video-only file cannot play on
         // its own. Each URL carries a playback nonce, as the apps put on their
-        // own media requests. India sessions relay the files through the proxy:
-        // their URLs are bound to the proxy IP, not to this device.
+        // own media requests.
         val formats = streaming.path("formats")
         if (formats.isArray) {
             val nonce = InnerTubeClient.newPlaybackNonce()
@@ -692,19 +571,14 @@ class YouTubeProvider : MainAPI() {
                 if (!mime.contains("video/")) continue
                 val quality = formatQuality(format)
                 if (!acc.seen.add("muxed|$quality")) continue
-                val url = if (viaIndia && handle != null) {
-                    handle.mediaUrl(InnerTubeClient.withPlaybackNonce(rawUrl, nonce))
-                } else {
-                    InnerTubeClient.withPlaybackNonce(rawUrl, nonce)
-                }
                 callback.invoke(
                     newExtractorLink(
                         source = name,
                         name = name,
-                        url = url,
+                        url = InnerTubeClient.withPlaybackNonce(rawUrl, nonce),
                         type = ExtractorLinkType.VIDEO,
                     ) {
-                        this.headers = if (viaIndia && handle != null) emptyMap() else linkHeaders
+                        this.headers = linkHeaders
                         this.quality = quality
                     }
                 )

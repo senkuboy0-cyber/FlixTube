@@ -1,4 +1,4 @@
-version = 7
+version = 8
 
 android {
     // The root build sets namespace "com.anime" for every module; override it so the
