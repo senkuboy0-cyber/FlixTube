@@ -195,33 +195,79 @@ class YouTubeProvider : MainAPI() {
     // ===================== details =====================
 
     override suspend fun load(url: String): LoadResponse? {
+        val videoId = videoIdOf(url) ?: return null
+
+        // Preferred path: the player response gives the title, the description and
+        // the length in one call, and loadLinks() reuses it for playback.
+        try {
+            val playerResponse = InnerTubeClient.playablePlayer(videoId)?.playerResponse
+            if (playerResponse != null) {
+                val details = playerResponse.path("videoDetails")
+                val title = YouTubeParsing.text(details, "title")
+                if (title != null) {
+                    val poster = YouTubeParsing.largestThumbnail(details, "thumbnail")
+                        ?: fallbackPoster(videoId)
+                    val lengthSeconds = YouTubeParsing.text(details, "lengthSeconds")?.toLongOrNull()
+                    val nextRoot = InnerTubeClient.next(videoId)
+                    return newMovieLoadResponse(
+                        name = title,
+                        url = watchUrl(videoId),
+                        type = TvType.Movie,
+                        dataUrl = videoId,
+                    ) {
+                        this.posterUrl = poster
+                        this.backgroundPosterUrl = poster
+                        this.plot = YouTubeParsing.text(details, "shortDescription")
+                        this.duration = lengthSeconds?.let { (it / 60).toInt() }
+                        this.year = YouTubeParsing.publishYear(nextRoot, currentYear())
+                        this.recommendations = relatedOf(videoId, nextRoot)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // fall through to the metadata fallbacks below
+        }
+
+        // The player endpoint refused (a bot check does this to every device identity
+        // at once). The watch-next feed and oEmbed still answer, so the details page
+        // is built from them instead of going empty; playback stays unavailable
+        // until the wall lifts.
         return try {
-            val videoId = videoIdOf(url) ?: return null
-            // The response is cached by the client, loadLinks() will reuse it for playback.
-            val playerResponse = InnerTubeClient.playablePlayer(videoId)?.playerResponse ?: return null
-            val details = playerResponse.path("videoDetails")
-            val title = YouTubeParsing.text(details, "title") ?: return null
-
-            val poster = YouTubeParsing.largestThumbnail(details, "thumbnail")
-                ?: fallbackPoster(videoId)
-            val lengthSeconds = YouTubeParsing.text(details, "lengthSeconds")?.toLongOrNull()
-
-            // One watch-next call provides both the upload date and the related shelf.
             val nextRoot = InnerTubeClient.next(videoId)
-
+            val title = YouTubeParsing.primaryTitle(nextRoot)
+                ?: oEmbedTitle(videoId)
+                ?: return null
             newMovieLoadResponse(
                 name = title,
                 url = watchUrl(videoId),
                 type = TvType.Movie,
                 dataUrl = videoId,
             ) {
-                this.posterUrl = poster
-                this.backgroundPosterUrl = poster
-                this.plot = YouTubeParsing.text(details, "shortDescription")
-                this.duration = lengthSeconds?.let { (it / 60).toInt() }
+                this.posterUrl = fallbackPoster(videoId)
+                this.backgroundPosterUrl = fallbackPoster(videoId)
+                this.plot = YouTubeParsing.primaryDescription(nextRoot)
                 this.year = YouTubeParsing.publishYear(nextRoot, currentYear())
                 this.recommendations = relatedOf(videoId, nextRoot)
             }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Title of a video from the oEmbed endpoint, which needs no InnerTube call. */
+    private suspend fun oEmbedTitle(videoId: String): String? {
+        return try {
+            val encoded = java.net.URLEncoder.encode(watchUrl(videoId), "UTF-8")
+            val res = app.get(
+                "https://www.youtube.com/oembed?url=$encoded&format=json",
+                headers = mapOf("User-Agent" to InnerTubeClient.webUserAgent()),
+            )
+            if (!res.isSuccessful) return null
+            Regex("\"title\":\"((?:[^\"\\\\]|\\\\.)*)\"")
+                .find(res.text)
+                ?.groupValues
+                ?.get(1)
+                ?.let { it.replace("\\\"", "\"").replace("\\\\", "") }
         } catch (e: Exception) {
             null
         }
@@ -340,7 +386,9 @@ class YouTubeProvider : MainAPI() {
             // something is still missing: the manifest that carries every quality,
             // and a direct file as the fallback. Stopping as soon as both exist
             // keeps the request count low, which keeps the bot checks away.
-            if (!acc.hasEverything) {
+            // When every identity was just refused for this video, the burst is
+            // skipped entirely so the flag is not deepened by hammering.
+            if (!acc.hasEverything && !InnerTubeClient.recentlyFailedAll(videoId)) {
                 for (client in InnerTubeClient.playbackClients) {
                     if (!asked.add(client.name)) continue
                     val playerResponse = InnerTubeClient.player(videoId, client) ?: continue

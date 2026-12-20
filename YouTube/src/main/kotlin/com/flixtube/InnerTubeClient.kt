@@ -89,6 +89,9 @@ object InnerTubeClient {
     private const val UA_WEB =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
+    /** The desktop browser identity, for plain page endpoints such as oEmbed. */
+    fun webUserAgent(): String = UA_WEB
+
     private val WEB = Client(
         name = "WEB",
         version = "2.20260708.00.00",
@@ -243,6 +246,38 @@ object InnerTubeClient {
     private val playerCache = LinkedHashMap<String, PlayerResult>()
 
     /**
+     * Remembers when a video last failed on every playback identity at once. When
+     * YouTube answers each identity with a bot check, retrying all of them again
+     * right away only deepens the flag; a short memory keeps one play from
+     * costing eight player requests, and lets the next attempt start fresh
+     * after the wall has lifted.
+     */
+    private const val FAILURE_MEMORY_MS = 60 * 1000L
+    private val totalFailures = HashMap<String, Long>()
+
+    /** True when every playback identity refused [videoId] within the last minute. */
+    fun recentlyFailedAll(videoId: String): Boolean = synchronized(totalFailures) {
+        val at = totalFailures[videoId] ?: return false
+        if (System.currentTimeMillis() - at < FAILURE_MEMORY_MS) return true
+        totalFailures.remove(videoId)
+        false
+    }
+
+    private fun markTotalFailure(videoId: String) = synchronized(totalFailures) {
+        totalFailures[videoId] = System.currentTimeMillis()
+        if (totalFailures.size > 64) {
+            val oldest = totalFailures.entries.minByOrNull { it.value }
+            if (oldest != null) totalFailures.remove(oldest.key)
+        }
+        Unit
+    }
+
+    private fun clearTotalFailure(videoId: String) = synchronized(totalFailures) {
+        totalFailures.remove(videoId)
+        Unit
+    }
+
+    /**
      * Player response of the first playback identity that is allowed to play [videoId].
      * A fresh response is reused for ten minutes, so load() and loadLinks() share one
      * request instead of hammering the player endpoint twice in a row; that alone
@@ -272,8 +307,10 @@ object InnerTubeClient {
                     playerCache.remove(playerCache.keys.first())
                 }
             }
+            clearTotalFailure(videoId)
             return result
         }
+        markTotalFailure(videoId)
         return null
     }
 

@@ -213,7 +213,39 @@ object YouTubeParsing {
         return found
     }
 
-    // ===================== player =====================
+    // ===================== watch next: primary video =====================
+
+    /**
+     * Title of the video a watch-next response was fetched for. The feed answers
+     * even when the player endpoint refuses with a bot check, so this keeps the
+     * details page populated while playback is unavailable.
+     */
+    fun primaryTitle(root: JsonNode?): String? {
+        if (root == null) return null
+        val infos = mutableListOf<JsonNode>()
+        collect(root, "videoPrimaryInfoRenderer", infos)
+        for (info in infos) {
+            val t = runsText(info, "title")
+            if (t != null) return t
+        }
+        return null
+    }
+
+    /**
+     * Description of the primary video of a watch-next response, carried by the
+     * attributed description block of the secondary info renderer.
+     */
+    fun primaryDescription(root: JsonNode?): String? {
+        if (root == null) return null
+        val infos = mutableListOf<JsonNode>()
+        collect(root, "videoSecondaryInfoRenderer", infos)
+        for (info in infos) {
+            val desc = info.path("attributedDescription")
+            val content = text(desc, "content")
+            if (content != null) return content
+        }
+        return null
+    }
 
     /** playabilityStatus.status of a player response ("OK", "LOGIN_REQUIRED", ...). */
     fun playabilityStatus(playerResponse: JsonNode?): String =
