@@ -94,10 +94,10 @@ class YouTubeProvider : MainAPI() {
      * this category flow through it; without one the category falls back to the
      * channel RSS feed (latest 15 videos, never geo-blocked).
      */
-    private const val MUSE_INDIA_CHANNEL = "UCYYhAzgWuxPauRXdPpLAX3Q"
+    private val MUSE_INDIA_CHANNEL = "UCYYhAzgWuxPauRXdPpLAX3Q"
 
     /** InnerTube browse params of the Videos tab of a channel (newest first). */
-    private const val PARAMS_VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
+    private val PARAMS_VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
 
     private val rows = listOf(
         Row("Live Now", "", FILTER_LIVE),
