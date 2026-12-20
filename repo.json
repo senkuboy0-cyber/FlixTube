@@ -1,0 +1,8 @@
+{
+  "name": "FlixTube",
+  "description": "CloudStream extension for YouTube - search, browse and stream YouTube videos.",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/builds/plugins.json"
+  ]
+}
