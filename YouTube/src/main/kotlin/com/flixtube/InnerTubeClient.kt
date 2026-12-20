@@ -11,36 +11,41 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /**
  * Minimal YouTube InnerTube API client.
  *
- * Every call is a JSON POST against https://www.youtube.com/youtubei/v1/<endpoint>.
- * The API answers to a handful of device profiles ("clients"); the profile sent in the
- * request context decides both the shape of the response and the kind of stream URLs
- * that come back.
+ * Every call is a JSON POST against https://<host>/youtubei/v1/<endpoint>. The host
+ * and the device profile ("client") sent in the request context decide both the
+ * shape of the response and the kind of stream URLs that come back:
  *
- * The playback identities below are ordered by how well their streams behave in real
- * playback, verified against sustained range requests (a player does not fetch a video
- * in one chunk, and some identities hand out URLs that the CDN refuses after the first
- * megabyte):
+ *  - the desktop host (www.youtube.com) answers to browser and phone profiles
+ *  - the dedicated app host (music.youtube.com) answers to a few app-store
+ *    device profiles and is far less likely to put a "confirm you are not a
+ *    bot" wall between the caller and the video; the profiles it hosts ask
+ *    for their player response there, not on the desktop host
  *
- *  - IOS           answers with an HLS master manifest whose variant playlists carry
- *                  every quality from 144p up to 2160p, audio muxed in, and the CDN
- *                  serves manifest, variant and segment requests without complaint
- *  - ANDROID_VR    (the older 1.61 build) answers with plain progressive URLs; its
- *                  direct links survive repeated range requests
- *  - ANDROID       same answer shape as ANDROID_VR, kept as an independent identity
- *  - TVHTML5_SIMPLY_EMBEDDED_PLAYER  last resort for embeddable videos
+ * Playback identities, ordered by how complete the playback they offer is:
  *
- * Identities that used to work but now hand out URLs the CDN refuses (the current
- * 1.65 headset build) or reject the player request outright (mobile web) are left
- * out on purpose: a URL that dies mid-play is worse than a lower quality one.
+ *  - IOS          answers with an HLS master manifest whose variant playlists carry
+ *                 every quality from 144p up to 2160p, audio muxed in, and the CDN
+ *                 serves manifest, variant and segment requests without complaint
+ *                 as long as they arrive under the same agent that asked for the
+ *                 manifest
+ *  - VISIONOS     a headset profile hosted on the dedicated host, same HLS answer
+ *  - ANDROID_VR   two headset builds on the dedicated host that hand out plain
+ *                 progressive URLs (audio and video in one file)
+ *  - ANDROID      a phone build on the desktop host with the same plain URLs
+ *  - WEB_EMBEDDED_PLAYER  an iframe profile for videos that are playable embedded
  *
- * WEB powers the metadata calls (search and the related-videos feed).
+ * Details that measurably change what YouTube answers with, and that all go
+ * through here so every request is shaped the same way:
  *
- * Two extras keep the player endpoint happy:
  *  - the visitor id is bootstrapped from the YouTube homepage before the first
- *    player call and then echoed back on every later request, which lowers the
- *    chance of the "confirm you are not a bot" wall
- *  - a short lived cache lets load() and loadLinks() share one player request instead
- *    of firing two identical bursts back to back
+ *    player call, then echoed both in the context JSON and in a header
+ *  - phone and headset profiles repeat their user agent inside the context JSON,
+ *    not only in the HTTP header
+ *  - desktop-host player requests carry the extra content flag the dedicated-host
+ *    ones reject; an embedded request declares the embed page it plays in
+ *  - every request declares the API format version header
+ *  - a short lived cache lets load() and loadLinks() share one player request
+ *    instead of firing two identical bursts back to back
  */
 object InnerTubeClient {
 
@@ -48,8 +53,8 @@ object InnerTubeClient {
         configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
     }
 
-    private const val API_BASE = "https://www.youtube.com/youtubei/v1"
-    private const val ORIGIN = "https://www.youtube.com"
+    private const val ORIGIN_WWW = "https://www.youtube.com"
+    private const val ORIGIN_MUSIC = "https://music.youtube.com"
 
     /** A device profile an InnerTube request is made with. */
     class Client(
@@ -62,8 +67,16 @@ object InnerTubeClient {
         val deviceMake: String? = null,
         val deviceModel: String? = null,
         val androidSdkVersion: String? = null,
-        val thirdPartyEmbedUrl: String? = null,
+        /** Repeat the user agent inside the context JSON, as app profiles do. */
+        val userAgentInContext: Boolean = false,
+        /** Ask the dedicated app host instead of the desktop host. */
+        val musicHost: Boolean = false,
+        /** Third-party iframe profile; the request declares an embed page. */
+        val embed: Boolean = false,
     ) {
+        /** The host this profile's endpoints live on. */
+        fun origin(): String = if (musicHost) ORIGIN_MUSIC else ORIGIN_WWW
+
         /** The "context" object every InnerTube request must carry. */
         fun context(): Map<String, Any> {
             val client = linkedMapOf<String, Any>(
@@ -73,16 +86,13 @@ object InnerTubeClient {
                 "hl" to "en",
             )
             visitorData?.let { client["visitorData"] = it }
+            if (userAgentInContext) client["userAgent"] = userAgent
             osName?.let { client["osName"] = it }
             osVersion?.let { client["osVersion"] = it }
             deviceMake?.let { client["deviceMake"] = it }
             deviceModel?.let { client["deviceModel"] = it }
             androidSdkVersion?.let { client["androidSdkVersion"] = it }
-            val context = linkedMapOf<String, Any>("client" to client)
-            thirdPartyEmbedUrl?.let {
-                context["thirdParty"] = linkedMapOf("embedUrl" to it)
-            }
-            return context
+            return linkedMapOf<String, Any>("client" to client)
         }
     }
 
@@ -109,28 +119,60 @@ object InnerTubeClient {
         osVersion = "18.3.2.22D82",
         deviceMake = "Apple",
         deviceModel = "iPhone16,2",
+        userAgentInContext = true,
     )
 
-    /**
-     * First backup: the older headset build still hands out plain progressive URLs
-     * whose range requests the CDN keeps serving. The current 1.65 build does not
-     * (its URLs are refused past the first chunk), so only 1.61 is used.
-     */
-    private val ANDROID_VR = Client(
+    /** Second HLS identity, hosted on the dedicated app host. */
+    private val VISIONOS = Client(
+        name = "VISIONOS",
+        version = "1.02",
+        id = "101",
+        userAgent =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 " +
+                "(KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        osName = "visionOS",
+        osVersion = "26.5.23O471",
+        deviceMake = "Apple",
+        deviceModel = "RealityDevice17,1",
+        musicHost = true,
+    )
+
+    /** First direct-file identity: the current headset build on the dedicated host. */
+    private val ANDROID_VR_165 = Client(
+        name = "ANDROID_VR",
+        version = "1.65.10",
+        id = "28",
+        userAgent =
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 " +
+                "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        osName = "Android",
+        osVersion = "12L",
+        deviceMake = "Oculus",
+        deviceModel = "Quest 3",
+        androidSdkVersion = "32",
+        userAgentInContext = true,
+        musicHost = true,
+    )
+
+    /** Second direct-file identity: the older headset build on the dedicated host. */
+    private val ANDROID_VR_161 = Client(
         name = "ANDROID_VR",
         version = "1.61.48",
         id = "28",
         userAgent =
             "com.google.android.apps.youtube.vr.oculus/1.61.48 " +
-                "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
+                "(Linux; U; Android 12; en_US; Oculus Quest 3; " +
+                "Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
         osName = "Android",
         osVersion = "12",
         deviceMake = "Oculus",
-        deviceModel = "Quest 3",
+        deviceModel = "Oculus Quest 3",
         androidSdkVersion = "32",
+        userAgentInContext = true,
+        musicHost = true,
     )
 
-    /** Second backup: an independent device identity with the same plain URLs. */
+    /** Third direct-file identity: a phone build on the desktop host. */
     private val ANDROID = Client(
         name = "ANDROID",
         version = "21.26.364",
@@ -139,19 +181,21 @@ object InnerTubeClient {
         osName = "Android",
         osVersion = "11",
         androidSdkVersion = "30",
+        userAgentInContext = true,
     )
 
-    /** Embedded TV identity; often still answers when the device ones are flagged. */
-    private val TV_EMBEDDED = Client(
-        name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        version = "2.0",
-        id = "85",
-        userAgent = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-        thirdPartyEmbedUrl = "https://www.google.com/",
+    /** Last resort for videos that are playable embedded. */
+    private val WEB_EMBEDDED = Client(
+        name = "WEB_EMBEDDED_PLAYER",
+        version = "2.20260708.00.00",
+        id = "56",
+        userAgent = UA_WEB,
+        embed = true,
     )
 
     /** Playback identities tried in order when a video is loaded. */
-    val playbackClients: List<Client> = listOf(IOS, ANDROID_VR, ANDROID, TV_EMBEDDED)
+    val playbackClients: List<Client> =
+        listOf(IOS, VISIONOS, ANDROID_VR_165, ANDROID_VR_161, ANDROID, WEB_EMBEDDED)
 
     // ===================== visitor id =====================
 
@@ -167,11 +211,11 @@ object InnerTubeClient {
         if (visitorData != null) return
         try {
             val res = app.get(
-                "$ORIGIN/",
+                "$ORIGIN_WWW/",
                 headers = mapOf(
                     "User-Agent" to UA_WEB,
                     "Accept-Language" to "en-US,en;q=0.9",
-                    "Referer" to "$ORIGIN/",
+                    "Referer" to "$ORIGIN_WWW/",
                 ),
             )
             if (!res.isSuccessful) return
@@ -192,27 +236,61 @@ object InnerTubeClient {
     }
 
     private fun headers(client: Client): Map<String, String> {
+        val origin = client.origin()
         val h = linkedMapOf(
             "Content-Type" to "application/json",
             "User-Agent" to client.userAgent,
             "X-YouTube-Client-Name" to client.id,
             "X-YouTube-Client-Version" to client.version,
-            "Origin" to ORIGIN,
-            "X-Origin" to ORIGIN,
-            "Referer" to "$ORIGIN/",
+            "X-Goog-Api-Format-Version" to "1",
+            "Origin" to origin,
+            "X-Origin" to origin,
+            "Referer" to "$origin/",
             "Accept-Language" to "en-US,en;q=0.9",
         )
         visitorData?.let { h["X-Goog-Visitor-Id"] = it }
         return h
     }
 
-    /** Headers the player must present when fetching a URL issued for [client]. */
-    fun linkHeaders(client: Client): Map<String, String> = mapOf(
+    /**
+     * Headers a player must present when fetching a URL issued for [client]. The
+     * manifest of a link and its variant playlists and segments are only served
+     * when they arrive under the agent that asked for them, so the agent of the
+     * issuing identity travels with every link.
+     */
+    fun linkHeaders(client: Client): Map<String, String> = linkedMapOf(
         "User-Agent" to client.userAgent,
-        "Referer" to "$ORIGIN/",
     )
 
+    // ===================== playback nonce =====================
+
+    private val NONCE_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+    /** A random playback nonce, the same shape the apps put on their media URLs. */
+    fun newPlaybackNonce(): String {
+        val rnd = java.security.SecureRandom()
+        return buildString(16) {
+            repeat(16) { append(NONCE_ALPHABET[rnd.nextInt(NONCE_ALPHABET.length)]) }
+        }
+    }
+
+    /**
+     * Appends the playback nonce to a media URL served from the video CDN, the way
+     * the apps themselves do for every playback. Idempotent, and left alone when
+     * the URL is not a CDN media URL.
+     */
+    fun withPlaybackNonce(url: String, nonce: String): String {
+        if (nonce.length != 16) return url
+        if (!url.contains(".googlevideo.com/") && !url.contains("//googlevideo.com/")) return url
+        val before = url.substringBefore('#')
+        val fragment = url.substring(before.length)
+        if (Regex("[?&]cpn=").containsMatchIn(before)) return url
+        val separator = if ('?' in before) "&" else "?"
+        return before + separator + "cpn=" + nonce + fragment
+    }
+
     private suspend fun post(endpoint: String, client: Client, body: Map<String, Any>): JsonNode? {
+        val origin = client.origin()
         val payload = linkedMapOf<String, Any>("context" to client.context())
         payload.putAll(body)
         val json = mapper.writeValueAsString(payload)
@@ -220,7 +298,7 @@ object InnerTubeClient {
         for (attempt in 1..2) {
             try {
                 val res = app.post(
-                    url = "$API_BASE/$endpoint?prettyPrint=false",
+                    url = "$origin/youtubei/v1/$endpoint?prettyPrint=false",
                     requestBody = json.toRequestBody("application/json; charset=utf-8".toMediaType()),
                     headers = headers(client),
                 )
@@ -269,6 +347,9 @@ object InnerTubeClient {
             val oldest = totalFailures.entries.minByOrNull { it.value }
             if (oldest != null) totalFailures.remove(oldest.key)
         }
+        // A wall this deep usually travels with a burned visitor id; forget the
+        // current one so the next attempt bootstraps a fresh one from the homepage.
+        visitorData = null
         Unit
     }
 
@@ -284,8 +365,9 @@ object InnerTubeClient {
      * already avoids a good share of the bot checks triggered by rapid re-requests.
      *
      * An "OK" verdict alone is not enough: a response without any stream URL is just
-     * as useless as a rejected one, so only identities whose answer actually carries
-     * an HLS manifest or plain progressive URLs are accepted.
+     * as useless as a rejected one (several identities answer OK with stream
+     * metadata but no playable URLs of their own), so only identities whose answer
+     * actually carries an HLS manifest or plain progressive URLs are accepted.
      */
     suspend fun playablePlayer(videoId: String): PlayerResult? {
         synchronized(playerCache) {
@@ -336,17 +418,28 @@ object InnerTubeClient {
 
     // ===================== endpoints =====================
 
-    /** Player response for [videoId]: details, stream URLs, HLS manifest and captions. */
-    suspend fun player(videoId: String, client: Client): JsonNode? =
-        post(
-            "player",
-            client,
-            linkedMapOf(
-                "videoId" to videoId,
-                "contentCheckOk" to true,
-                "racyCheckOk" to true,
-            ),
+    /**
+     * Player response for [videoId]: details, stream URLs, HLS manifest and captions.
+     *
+     * The desktop-host profiles carry the extra content flag and, when embedded,
+     * declare the embed page they play in; the dedicated-host profiles reject both
+     * extras, so they are left off there.
+     */
+    suspend fun player(videoId: String, client: Client): JsonNode? {
+        val body = linkedMapOf<String, Any>(
+            "videoId" to videoId,
+            "contentCheckOk" to true,
+            "racyCheckOk" to true,
         )
+        if (!client.musicHost) body["videoCheckOk"] = true
+        if (client.embed) {
+            body["thirdParty"] = linkedMapOf("embedUrl" to "$ORIGIN_WWW/embed/$videoId")
+            body["playbackContext"] = linkedMapOf(
+                "contentPlaybackContext" to linkedMapOf("html5Preference" to "HTML5_PREF_WANTS"),
+            )
+        }
+        return post("player", client, body)
+    }
 
     /** Video search. [params] selects a filter, for example videos only or live only. */
     suspend fun search(query: String, params: String?): JsonNode? {
