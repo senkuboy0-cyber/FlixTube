@@ -2,14 +2,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/builds/YouTube.cs3",
         "status": 1,
-        "version": 6,
+        "version": 7,
         "name": "YouTube",
         "internalName": "YouTube",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "YouTube Provider - search, browse and stream YouTube videos, with a Muse India category",
-        "fileSize": 68684,
+        "fileSize": 71406,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixTube",
         "language": "en",
         "tvTypes": [
@@ -17,6 +17,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/refs/heads/main/YouTube/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-70c5f6df980e713d4962195373f03f1d5f8c553ebe6792db2f323c6cafeaf7f5"
+        "fileHash": "sha256-3355885df70e0d6ba289d0ea09a0ef468a88ce580a509b90b0f8fd761e289384"
     }
 ]
