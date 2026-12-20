@@ -14,17 +14,31 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * Every call is a JSON POST against https://www.youtube.com/youtubei/v1/<endpoint>.
  * The API answers to a handful of device profiles ("clients"); the profile sent in the
  * request context decides both the shape of the response and the kind of stream URLs
- * that come back:
+ * that come back.
  *
- *  - ANDROID_VR  returns progressive stream URLs in the clear (no signature deciphering)
- *  - IOS         returns an HLS master manifest covering every quality up to 4K
- *  - ANDROID     returns progressive stream URLs as a backup identity
- *  - TVHTML5 / MWEB  embedded and mobile-web identities kept as last resorts
- *  - WEB         powers the metadata calls (search and the related-videos feed)
+ * The playback identities below are ordered by how well their streams behave in real
+ * playback, verified against sustained range requests (a player does not fetch a video
+ * in one chunk, and some identities hand out URLs that the CDN refuses after the first
+ * megabyte):
+ *
+ *  - IOS           answers with an HLS master manifest whose variant playlists carry
+ *                  every quality from 144p up to 2160p, audio muxed in, and the CDN
+ *                  serves manifest, variant and segment requests without complaint
+ *  - ANDROID_VR    (the older 1.61 build) answers with plain progressive URLs; its
+ *                  direct links survive repeated range requests
+ *  - ANDROID       same answer shape as ANDROID_VR, kept as an independent identity
+ *  - TVHTML5_SIMPLY_EMBEDDED_PLAYER  last resort for embeddable videos
+ *
+ * Identities that used to work but now hand out URLs the CDN refuses (the current
+ * 1.65 headset build) or reject the player request outright (mobile web) are left
+ * out on purpose: a URL that dies mid-play is worse than a lower quality one.
+ *
+ * WEB powers the metadata calls (search and the related-videos feed).
  *
  * Two extras keep the player endpoint happy:
- *  - the visitor id that travels with every response is stored and echoed back on
- *    later requests, which lowers the chance of the "confirm you are not a bot" wall
+ *  - the visitor id is bootstrapped from the YouTube homepage before the first
+ *    player call and then echoed back on every later request, which lowers the
+ *    chance of the "confirm you are not a bot" wall
  *  - a short lived cache lets load() and loadLinks() share one player request instead
  *    of firing two identical bursts back to back
  */
@@ -82,35 +96,7 @@ object InnerTubeClient {
         userAgent = UA_WEB,
     )
 
-    private val ANDROID_VR = Client(
-        name = "ANDROID_VR",
-        version = "1.65.10",
-        id = "28",
-        userAgent =
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 " +
-                "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        osName = "Android",
-        osVersion = "12L",
-        deviceMake = "Oculus",
-        deviceModel = "Quest 3",
-        androidSdkVersion = "32",
-    )
-
-    /** Older headset build of the same client family, kept as a backup identity. */
-    private val ANDROID_VR_OLD = Client(
-        name = "ANDROID_VR",
-        version = "1.61.48",
-        id = "28",
-        userAgent =
-            "com.google.android.apps.youtube.vr.oculus/1.61.48 " +
-                "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
-        osName = "Android",
-        osVersion = "12",
-        deviceMake = "Oculus",
-        deviceModel = "Quest 3",
-        androidSdkVersion = "31",
-    )
-
+    /** Primary playback identity: its HLS manifest covers every quality up to 2160p. */
     private val IOS = Client(
         name = "IOS",
         version = "21.26.4",
@@ -122,6 +108,26 @@ object InnerTubeClient {
         deviceModel = "iPhone16,2",
     )
 
+    /**
+     * First backup: the older headset build still hands out plain progressive URLs
+     * whose range requests the CDN keeps serving. The current 1.65 build does not
+     * (its URLs are refused past the first chunk), so only 1.61 is used.
+     */
+    private val ANDROID_VR = Client(
+        name = "ANDROID_VR",
+        version = "1.61.48",
+        id = "28",
+        userAgent =
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 " +
+                "(Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
+        osName = "Android",
+        osVersion = "12",
+        deviceMake = "Oculus",
+        deviceModel = "Quest 3",
+        androidSdkVersion = "32",
+    )
+
+    /** Second backup: an independent device identity with the same plain URLs. */
     private val ANDROID = Client(
         name = "ANDROID",
         version = "21.26.364",
@@ -141,24 +147,40 @@ object InnerTubeClient {
         thirdPartyEmbedUrl = "https://www.google.com/",
     )
 
-    private val MWEB = Client(
-        name = "MWEB",
-        version = "2.20260708.00.00",
-        id = "2",
-        userAgent =
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_10 like Mac OS X) " +
-                "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
-    )
-
     /** Playback identities tried in order when a video is loaded. */
-    val playbackClients: List<Client> = listOf(ANDROID_VR, IOS, ANDROID, ANDROID_VR_OLD, TV_EMBEDDED, MWEB)
-
-    /** Playback identities other than the one a cached player response came from. */
-    fun remainingClients(used: Client): List<Client> = playbackClients.filter { it !== used }
+    val playbackClients: List<Client> = listOf(IOS, ANDROID_VR, ANDROID, TV_EMBEDDED)
 
     // ===================== visitor id =====================
 
     private var visitorData: String? = null
+
+    /**
+     * Makes sure a visitor id exists before the first player call: the homepage is
+     * fetched once and the id its HTML embeds is kept. Responses of later API calls
+     * refresh it, but having one from the very start lowers the chance that the
+     * first player request is answered with a bot check.
+     */
+    suspend fun ensureVisitorData() {
+        if (visitorData != null) return
+        try {
+            val res = app.get(
+                "$ORIGIN/",
+                headers = mapOf(
+                    "User-Agent" to UA_WEB,
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Referer" to "$ORIGIN/",
+                ),
+            )
+            if (!res.isSuccessful) return
+            Regex("\"visitorData\":\"([^\"]+)\"")
+                .find(res.text)
+                ?.groupValues
+                ?.get(1)
+                ?.let { visitorData = it }
+        } catch (e: Exception) {
+            // A missing visitor id is not fatal: responses of every API call also carry one.
+        }
+    }
 
     /** Stores the visitor id that travels with every response, if one is present. */
     private fun rememberVisitor(root: JsonNode?) {
@@ -225,6 +247,10 @@ object InnerTubeClient {
      * A fresh response is reused for ten minutes, so load() and loadLinks() share one
      * request instead of hammering the player endpoint twice in a row; that alone
      * already avoids a good share of the bot checks triggered by rapid re-requests.
+     *
+     * An "OK" verdict alone is not enough: a response without any stream URL is just
+     * as useless as a rejected one, so only identities whose answer actually carries
+     * an HLS manifest or plain progressive URLs are accepted.
      */
     suspend fun playablePlayer(videoId: String): PlayerResult? {
         synchronized(playerCache) {
@@ -234,9 +260,11 @@ object InnerTubeClient {
                 playerCache.remove(videoId)
             }
         }
+        ensureVisitorData()
         for (client in playbackClients) {
             val response = player(videoId, client) ?: continue
             if (YouTubeParsing.playabilityStatus(response) != "OK") continue
+            if (!hasUsableStreams(response)) continue
             val result = PlayerResult(response, client, System.currentTimeMillis())
             synchronized(playerCache) {
                 playerCache[videoId] = result
@@ -247,6 +275,26 @@ object InnerTubeClient {
             return result
         }
         return null
+    }
+
+    /**
+     * True when the player response carries at least one playable source: an HLS
+     * manifest, or a format with a plain URL that mixes audio and video.
+     */
+    fun hasUsableStreams(playerResponse: JsonNode): Boolean {
+        val streaming = playerResponse.path("streamingData")
+        if (streaming.isMissingNode || streaming.isNull) return false
+        val hls = YouTubeParsing.text(streaming, "hlsManifestUrl")
+        if (!hls.isNullOrBlank()) return true
+        val formats = streaming.path("formats")
+        if (formats.isArray) {
+            for (f in formats) {
+                val url = YouTubeParsing.text(f, "url") ?: continue
+                val mime = YouTubeParsing.text(f, "mimeType") ?: continue
+                if (url.isNotBlank() && mime.contains("video/")) return true
+            }
+        }
+        return false
     }
 
     // ===================== endpoints =====================

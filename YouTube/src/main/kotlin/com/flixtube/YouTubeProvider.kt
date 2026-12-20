@@ -15,12 +15,17 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
  * set of curated video searches (live now, trailers, full movies, music and so on)
  * because the signed-out home feed returns no items to anonymous API clients.
  *
- * Streams come in two flavours and both are offered:
- *  - progressive MP4 URLs issued for a device client (small but direct)
- *  - an adaptive HLS manifest issued for the iOS client (every quality up to 4K)
+ * Playback is built from the player response that proved easiest to play end to end:
  *
- * The player response collected while opening a video is cached for a few minutes, so
- * pressing play reuses it instead of firing the same burst of requests again.
+ *  - an adaptive HLS master manifest (every quality from 144p up to 2160p, audio
+ *    muxed in) is offered once as an automatic band and once per fixed quality,
+ *    so the picker can pin a resolution: each variant playlist is a real link
+ *  - plain progressive MP4 URLs (audio and video in one file) follow as a
+ *    lower quality fallback for players that prefer a single direct file
+ *
+ * The playback identities are asked one at a time and only as long as something is
+ * still missing, so pressing play costs at most a couple of player requests instead
+ * of a burst, which keeps the bot checks away.
  *
  * Subtitles are the caption tracks of the player response converted to WebVTT on the fly.
  */
@@ -251,27 +256,64 @@ class YouTubeProvider : MainAPI() {
         return 360
     }
 
+    /** One fixed-quality playlist of an HLS master manifest. */
+    private class HlsVariant(val height: Int, val url: String)
+
     /**
-     * Highest resolution advertised by the HLS master playlist, so the manifest link
-     * shows a sensible quality badge in the player.
+     * Turns a variant playlist reference into an absolute URL. Master manifests
+     * usually carry absolute https URLs, but a path-only reference is resolved
+     * against the manifest location so the link works either way.
      */
-    private suspend fun hlsQuality(manifestUrl: String, client: InnerTubeClient.Client): Int {
-        return try {
-            val body = app.get(manifestUrl, headers = InnerTubeClient.linkHeaders(client)).text
-            val heights = Regex("""RESOLUTION=\d+x(\d+)""").findAll(body)
-                .mapNotNull { it.groupValues[1].toIntOrNull() }
-                .toList()
-            heights.maxOrNull() ?: 1080
-        } catch (e: Exception) {
-            1080
+    private fun resolveHlsUri(manifestUrl: String, uri: String): String {
+        if (uri.startsWith("http://") || uri.startsWith("https://")) return uri
+        val scheme = manifestUrl.substringBefore("://")
+        val host = manifestUrl.substringAfter("://").substringBefore('/')
+        return if (uri.startsWith("/")) {
+            "$scheme://$host$uri"
+        } else {
+            manifestUrl.substringBeforeLast('/') + "/" + uri
         }
+    }
+
+    /**
+     * Fixed-quality variants of an HLS master manifest, tallest first and capped
+     * so the picker stays readable. Each entry is a playlist URL of its own that
+     * the player can pin to one resolution.
+     */
+    private fun parseHlsVariants(manifestUrl: String, body: String): List<HlsVariant> {
+        val lines = body.split('\n')
+        val out = mutableListOf<HlsVariant>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i].trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                val uri = lines.getOrNull(i + 1)?.trim().orEmpty()
+                if (uri.isNotEmpty() && !uri.startsWith("#")) {
+                    val height = Regex("""RESOLUTION=\d+x(\d+)""").find(line)
+                        ?.groupValues
+                        ?.get(1)
+                        ?.toIntOrNull()
+                        ?: 0
+                    if (height > 0) out.add(HlsVariant(height, resolveHlsUri(manifestUrl, uri)))
+                    i += 2
+                    continue
+                }
+            }
+            i++
+        }
+        return out.distinctBy { it.height }.sortedByDescending { it.height }.take(8)
     }
 
     /** Accumulator shared by every client loop of one loadLinks call. */
     private class Streams {
         val seen = HashSet<String>()
         var subsDone = false
+        var hasHls = false
+        var hasMuxed = false
         var any = false
+
+        /** A manifest plus a progressive file is the full offer; asking further is a burst. */
+        val hasEverything: Boolean get() = hasHls && hasMuxed
     }
 
     override suspend fun loadLinks(
@@ -284,18 +326,27 @@ class YouTubeProvider : MainAPI() {
             // data = the bare video id from load()
             val videoId = videoIdOf(data) ?: return false
             val acc = Streams()
+            val asked = HashSet<String>()
 
             // The response cached while opening the video is used first, so pressing
             // play does not hit the player endpoint again with the same identity.
             val cached = InnerTubeClient.playablePlayer(videoId)
             if (cached != null) {
+                asked.add(cached.client.name)
                 emitStreams(cached.playerResponse, cached.client, acc, subtitleCallback, callback)
-                // The remaining identities are asked for their extra streams (the iOS
-                // HLS manifest in particular covers every quality up to 4K).
-                for (client in InnerTubeClient.remainingClients(cached.client)) {
+            }
+
+            // The remaining identities are asked one at a time, each only while
+            // something is still missing: the manifest that carries every quality,
+            // and a direct file as the fallback. Stopping as soon as both exist
+            // keeps the request count low, which keeps the bot checks away.
+            if (!acc.hasEverything) {
+                for (client in InnerTubeClient.playbackClients) {
+                    if (!asked.add(client.name)) continue
                     val playerResponse = InnerTubeClient.player(videoId, client) ?: continue
                     if (YouTubeParsing.playabilityStatus(playerResponse) != "OK") continue
                     emitStreams(playerResponse, client, acc, subtitleCallback, callback)
+                    if (acc.hasEverything) break
                 }
             }
             acc.any
@@ -304,7 +355,7 @@ class YouTubeProvider : MainAPI() {
         }
     }
 
-    /** Emits every stream one player response carries: captions, muxed files and HLS. */
+    /** Emits every stream one player response carries: captions, HLS and muxed files. */
     private suspend fun emitStreams(
         playerResponse: JsonNode,
         client: InnerTubeClient.Client,
@@ -325,7 +376,53 @@ class YouTubeProvider : MainAPI() {
             if (tracks.isNotEmpty()) acc.subsDone = true
         }
 
-        // Progressive streams: audio and video muxed in one file.
+        // Adaptive HLS manifest: offered once as an automatic band and once per fixed
+        // quality. The master is fetched here to read its variants; the player
+        // downloads it again itself when the automatic link is picked.
+        val hls = YouTubeParsing.text(streaming, "hlsManifestUrl")
+        if (hls != null && !acc.hasHls) {
+            val headers = InnerTubeClient.linkHeaders(client)
+            val body = try {
+                app.get(hls, headers = headers).text
+            } catch (e: Exception) {
+                null
+            }
+            val variants = if (body != null) parseHlsVariants(hls, body) else emptyList()
+            val bestHeight = variants.maxOfOrNull { it.height } ?: 1080
+
+            callback.invoke(
+                newExtractorLink(
+                    source = name,
+                    name = "$name Auto",
+                    url = hls,
+                    type = ExtractorLinkType.M3U8,
+                ) {
+                    this.headers = headers
+                    this.quality = bestHeight
+                }
+            )
+            for (variant in variants) {
+                if (!acc.seen.add("hls|${variant.height}")) continue
+                callback.invoke(
+                    newExtractorLink(
+                        source = name,
+                        name = "$name ${variant.height}p",
+                        url = variant.url,
+                        type = ExtractorLinkType.M3U8,
+                    ) {
+                        this.headers = headers
+                        this.quality = variant.height
+                    }
+                )
+            }
+            acc.hasHls = true
+            acc.any = true
+        }
+
+        // Progressive streams: audio and video muxed in one file. Formats without
+        // audio (the adaptive ones) are skipped: a video-only file cannot play on
+        // its own, and some identities whose URLs the CDN refuses are better left
+        // out than offered broken.
         val formats = streaming.path("formats")
         if (formats.isArray) {
             for (format in formats) {
@@ -345,26 +442,9 @@ class YouTubeProvider : MainAPI() {
                         this.quality = quality
                     }
                 )
+                acc.hasMuxed = true
                 acc.any = true
             }
-        }
-
-        // Adaptive HLS manifest: all qualities in one link, player picks the band.
-        val hls = YouTubeParsing.text(streaming, "hlsManifestUrl")
-        if (hls != null && acc.seen.add("hls|$hls")) {
-            val quality = hlsQuality(hls, client)
-            callback.invoke(
-                newExtractorLink(
-                    source = name,
-                    name = "$name Auto",
-                    url = hls,
-                    type = ExtractorLinkType.M3U8,
-                ) {
-                    this.headers = InnerTubeClient.linkHeaders(client)
-                    this.quality = quality
-                }
-            )
-            acc.any = true
         }
     }
 }
