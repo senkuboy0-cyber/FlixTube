@@ -41,12 +41,17 @@ object HlsProxy {
     /**
      * Upstream proxy used for geo-locked content, e.g. the Muse India
      * category. Format: "http://host:port" or "http://user:pass@host:port".
-     * Null or blank = no upstream proxy (direct requests from this device).
+     * Null or blank = no explicit proxy; the free pool below then supplies one.
      */
     @Volatile
     var indiaProxyUrl: String? = null
 
-    fun indiaProxyConfigured(): Boolean = !indiaProxyUrl.isNullOrBlank()
+    /** True when an explicit proxy is set or the free pool has a verified one. */
+    fun indiaProxyConfigured(): Boolean {
+        indiaProxyUrl?.takeIf { it.isNotBlank() }?.let { return true }
+        maybePrefetchPool()
+        synchronized(poolLock) { return poolVerified.isNotEmpty() }
+    }
 
     // ===================== http clients =====================
 
@@ -57,7 +62,7 @@ object HlsProxy {
 
     /** An OkHttp client bound to the configured India proxy (or a direct one). */
     fun indiaClient(): OkHttpClient {
-        val url = indiaProxyUrl ?: return directClient
+        val url = indiaProxyUrl ?: pooledIndiaProxy() ?: return directClient
         indiaClientCache?.let { if (it.first == url) return it.second }
         synchronized(this) {
             indiaClientCache?.let { if (it.first == url) return it.second }
@@ -93,6 +98,142 @@ object HlsProxy {
             }
         }
         return builder.build()
+    }
+
+    // ===================== free proxy pool =====================
+
+    /**
+     * Fresh India proxies from free-proxy-list.net. The site rotates its
+     * freshest proxies every minute; the pool re-scrapes when stale, verifies
+     * every candidate against YouTube and records the country YouTube itself
+     * assigns to the exit IP. An IN exit wins; cloud ranges that verify fine
+     * but end up classified non-India cannot unlock the geo wall and are only
+     * used as a relay fallback. Candidates are checked on a background thread
+     * so home page loading never waits on them.
+     */
+
+    private const val FPL_INDIA_URL = "https://free-proxy-list.net/india-proxy.html"
+    private const val FPL_URL = "https://free-proxy-list.net/"
+    private const val FPL_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+    private const val POOL_TTL_MS = 90_000L
+
+    private val poolLock = Object()
+    private var poolFetchedAt = 0L
+    private val poolVerified = mutableListOf<Pair<String, String?>>() // addr to YouTube country
+    private val poolDead = HashSet<String>()
+
+    @Volatile
+    private var poolPrefetching = false
+
+    private fun maybePrefetchPool() {
+        if (indiaProxyUrl != null) return
+        synchronized(poolLock) {
+            if (poolPrefetching) return
+            if (System.currentTimeMillis() - poolFetchedAt <= POOL_TTL_MS) return
+            poolPrefetching = true
+        }
+        thread(name = "FlixTubeProxyPool", isDaemon = true) {
+            try {
+                refreshPool()
+            } catch (e: Exception) {
+                // a failed scrape just leaves the pool empty for this cycle
+            } finally {
+                synchronized(poolLock) { poolPrefetching = false }
+            }
+        }
+    }
+
+    private fun refreshPool() {
+        val addrs = scrapePool().filter { addr ->
+            synchronized(poolLock) { addr !in poolDead }
+        }
+        val verifiedNow = mutableListOf<Pair<String, String?>>()
+        for (addr in addrs) {
+            if (!verifyProxy(addr)) {
+                synchronized(poolLock) { poolDead.add(addr) }
+                continue
+            }
+            val country = ytCountry(addr)
+            verifiedNow.add(addr to country)
+            if (country == "IN") break // good enough, stop verifying
+        }
+        synchronized(poolLock) {
+            poolFetchedAt = System.currentTimeMillis()
+            poolVerified.clear()
+            poolVerified.addAll(verifiedNow)
+        }
+    }
+
+    /** The pool's pick: an IN exit first, then any verified non-US relay. */
+    private fun pooledIndiaProxy(): String? {
+        synchronized(poolLock) {
+            poolVerified.firstOrNull { it.second == "IN" }?.let { return "http://" + it.first }
+            poolVerified.firstOrNull { it.second != "US" }?.let { return "http://" + it.first }
+            return null
+        }
+    }
+
+    /** India entries of the freshest batches on both free-proxy-list pages. */
+    private fun scrapePool(): List<String> {
+        val found = LinkedHashSet<String>()
+        for (url in listOf(FPL_INDIA_URL, FPL_URL)) {
+            val body = try {
+                directClient.newCall(
+                    Request.Builder().url(url).header("User-Agent", FPL_UA).build()
+                ).execute().use { res ->
+                    if (!res.isSuccessful) null else res.body?.string()
+                }
+            } catch (e: Exception) {
+                null
+            } ?: continue
+            for (m in Regex("<tr><td class='hd-ip'>([\\d.]+:\\d+)</td><td>([A-Z]{2})</td>").findAll(body)) {
+                if (m.groupValues[2] == "IN") found.add(m.groupValues[1])
+            }
+            for (m in Regex("<tr><td class='hd-ip'>([\\d.]+:\\d+)</td><td>(?:HTTP|HTTPS|SOCKS[45]?)</td>").findAll(body)) {
+                found.add(m.groupValues[1])
+            }
+        }
+        return found.toList()
+    }
+
+    private fun verifyProxy(addr: String): Boolean {
+        return try {
+            val client = buildClient("http://$addr").newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url("https://www.youtube.com/robots.txt")
+                .header("User-Agent", FPL_UA)
+                .header("Accept-Encoding", "identity")
+                .build()
+            client.newCall(req).execute().use { res -> res.isSuccessful }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** The country code YouTube stamps on its own homepage for this exit IP. */
+    private fun ytCountry(addr: String): String? {
+        return try {
+            val client = buildClient("http://$addr").newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url("https://www.youtube.com/?hl=en&gl=US")
+                .header("User-Agent", FPL_UA)
+                .header("Accept-Encoding", "identity")
+                .build()
+            client.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return null
+                val body = res.body?.string() ?: return null
+                Regex("id=\"country-code\"[^>]*>([A-Z]{2})<").find(body)?.groupValues?.get(1)
+                    ?: Regex("\"countryCode\":\\s*\"([A-Z]{2})\"").find(body)?.groupValues?.get(1)
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     // ===================== session registry =====================

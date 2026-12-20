@@ -33,9 +33,15 @@ var indiaProxyUrl: String? = null   // e.g. "http://user:pass@india-host:8080"
 ```
 
 When it is set, the Muse India category (listing, continuation pages, player
-requests, HLS playlists and media segments) is fetched through that proxy. When
-it is null the category still works for users whose own network can see the
-channel, and elsewhere falls back to the RSS list.
+requests, HLS playlists and media segments) is fetched through that proxy.
+
+**Free proxy pool (default).** Without an explicit proxy the plugin scrapes the
+freshest India proxies from [free-proxy-list.net](https://free-proxy-list.net/)
+every ~90 seconds on a background thread, verifies each candidate against
+YouTube and rotates. Verified candidates whose exit IP YouTube itself
+classifies as `IN` unlock the category; cloud ranges that verify but end up
+classified non-India are only used as a relay fallback, and the category falls
+back to the RSS list (latest 15 videos) when nothing unlocks the geo wall.
 
 ## Install in CloudStream
 
