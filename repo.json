@@ -1,0 +1,9 @@
+{
+  "name": "FlixTube",
+  "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/refs/heads/main/YouTube/icon.png",
+  "description": "Cloudstream YouTube Extension",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/refs/heads/builds/plugins.json"
+  ]
+}
