@@ -8,7 +8,7 @@ android {
 
 cloudstream {
     language = "en"
-    description = "YouTube Provider - search, browse and stream YouTube videos, with a Muse India category"
+    description = "YouTube Provider - search, browse and stream YouTube videos"
     authors = listOf("senkuboy0-cyber")
 
     /**
