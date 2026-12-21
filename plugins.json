@@ -2,14 +2,14 @@
     {
         "url": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/builds/YouTube.cs3",
         "status": 1,
-        "version": 8,
+        "version": 9,
         "name": "YouTube",
         "internalName": "YouTube",
         "authors": [
             "senkuboy0-cyber"
         ],
         "description": "YouTube Provider - search, browse and stream YouTube videos",
-        "fileSize": 59527,
+        "fileSize": 60326,
         "repositoryUrl": "https://github.com/senkuboy0-cyber/FlixTube",
         "language": "en",
         "tvTypes": [
@@ -17,6 +17,6 @@
         ],
         "iconUrl": "https://raw.githubusercontent.com/senkuboy0-cyber/FlixTube/refs/heads/main/YouTube/icon.png",
         "apiVersion": 1,
-        "fileHash": "sha256-a6bc4c17999b2bfcfe56bd49f12600996dd8dfd555192e945d9d661e3938beff"
+        "fileHash": "sha256-1b4079515dfd3a3a9c97d5b0b4dc1203569a36aad92ba4188132b66468299e5f"
     }
 ]
