@@ -11,9 +11,10 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
  *
  * The whole provider speaks to the InnerTube API that the YouTube apps themselves use:
  * search lists videos, the player endpoint resolves a video id into stream URLs and the
- * watch-next endpoint supplies the upload date plus related titles. The home page is a
- * set of curated video searches (live now, trailers, full movies, music and so on)
- * because the signed-out home feed returns no items to anonymous API clients.
+ * watch-next endpoint supplies the upload date plus related titles. The home page is
+ * YouTube's own category feeds: the topic channels the platform keeps for each category
+ * (movies, music, gaming and so on), answered through the browse endpoint, because the
+ * signed-out home feed returns no items to anonymous API clients.
  *
  * Playback is built from the player response that proved easiest to play end to end:
  *
@@ -44,8 +45,8 @@ class YouTubeProvider : MainAPI() {
         /** InnerTube search filter: single videos, no channels or playlists. */
         private const val FILTER_VIDEOS = "EgIQAQ=="
 
-        /** InnerTube search filter: live streams currently on air. */
-        private const val FILTER_LIVE = "EgJAAQ=="
+        /** InnerTube channel-tab selector: the videos tab of a channel page. */
+        private const val PARAM_VIDEOS_TAB = "EgZ2aWRlb3PyBgQKAjoA"
 
         fun watchUrl(videoId: String) = "https://www.youtube.com/watch?v=$videoId"
 
@@ -82,23 +83,26 @@ class YouTubeProvider : MainAPI() {
     // ===================== home page =====================
 
     /**
-     * One home page row: a curated search with its query and optional filter.
+     * One home page row: a category feed addressed by its browse id. Each category
+     * is a topic channel YouTube maintains for the category; its home page answers
+     * with the whole feed, while the movies channel publishes through its videos
+     * tab instead, selected with the tab params.
      */
-    private class Row(val title: String, val query: String, val params: String?)
+    private class Row(val title: String, val browseId: String, val params: String? = null)
 
     private val rows = listOf(
-        Row("Live Now", "", FILTER_LIVE),
-        Row("Trending Trailers", "official trailer", FILTER_VIDEOS),
-        Row("Full Movies", "full movie", FILTER_VIDEOS),
-        Row("Hindi Movies", "full movie hindi", FILTER_VIDEOS),
-        Row("Trending Music", "official music video", FILTER_VIDEOS),
-        Row("Movie Clips", "best movie scene", FILTER_VIDEOS),
-        Row("Anime Episodes", "anime full episode", FILTER_VIDEOS),
-        Row("Web Series", "web series full episode", FILTER_VIDEOS),
+        Row("Movies & TV", "UCh45lRYcfwm_7knsjCa5Yzw", PARAM_VIDEOS_TAB),
+        Row("Music", "UC-9-kyTW8ZkZNDHQJ6FgpwQ"),
+        Row("Gaming", "UCOpNcN46UbXVtpKMrmU4Abg"),
+        Row("Sports", "UCEgdi0XIXXZ-qJOFPf4JSKw"),
+        Row("News", "UCYfdidRxbB8Qhf0Nx7ioOYw"),
+        Row("Learning", "UCtFRv9O2AHqOZjjynzrv-xg"),
+        Row("Fashion & Beauty", "UCrpQ4p1Ql_hG8rKXIKM1MOQ"),
+        Row("Live", "UC4R8DWoMoI7CAwX8_LjQHig"),
     )
 
     private fun rowKey(row: Row): String =
-        "${row.title}|${row.query}|${row.params ?: ""}"
+        "${row.title}|${row.browseId}|${row.params ?: ""}"
 
     /**
      * mainPageOf takes pairs of (data, name): the first element is handed back as
@@ -107,13 +111,13 @@ class YouTubeProvider : MainAPI() {
     override val mainPage = mainPageOf(*rows.map { rowKey(it) to it.title }.toTypedArray())
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // data = "title|query|params"
+        // data = "title|browseId|params"
         val parts = request.data.split('|')
         val title = parts.getOrNull(0) ?: request.name
-        val query = parts.getOrNull(1).orEmpty()
+        val browseId = parts.getOrNull(1).orEmpty()
         val params = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
         return try {
-            val items = searchRowItems(request.data, query, params, page)
+            val items = browseRowItems(request.data, browseId, params, page)
             if (items.isEmpty()) {
                 newHomePageResponse(emptyList(), false)
             } else {
@@ -125,19 +129,25 @@ class YouTubeProvider : MainAPI() {
         }
     }
 
-    /** One page of a curated search row, chained through its continuation token. */
-    private suspend fun searchRowItems(key: String, query: String, params: String?, page: Int): List<SearchResponse> {
+    /**
+     * One page of a category feed row, chained through its continuation token.
+     * A feed page can carry a few hundred items; the row shows the first slice
+     * and the rest arrive over the page chain.
+     */
+    private suspend fun browseRowItems(key: String, browseId: String, params: String?, page: Int): List<SearchResponse> {
         val root = if (page == 1) {
-            val first = InnerTubeClient.search(query, params)
+            val first = InnerTubeClient.browse(browseId, params)
             rememberHomeContinuation(key, 1, first)
             first
         } else {
             val token = HomeContinuations.take(key, page) ?: return emptyList()
-            val next = InnerTubeClient.searchContinuation(token)
+            val next = InnerTubeClient.browseContinuation(token)
             rememberHomeContinuation(key, page, next)
             next
         }
-        return YouTubeParsing.searchResults(root).mapNotNull { it.toSearchResponse() }
+        return YouTubeParsing.videosFromAnyLayout(root)
+            .mapNotNull { it.toSearchResponse() }
+            .take(50)
     }
 
     /** Stores the continuation token found in a home page response, if any. */

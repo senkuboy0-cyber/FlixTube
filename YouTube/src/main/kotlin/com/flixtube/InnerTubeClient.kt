@@ -99,14 +99,14 @@ object InnerTubeClient {
     }
 
     private const val UA_WEB =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
     /** The desktop browser identity, for plain page endpoints such as oEmbed. */
     fun webUserAgent(): String = UA_WEB
 
     private val WEB = Client(
         name = "WEB",
-        version = "2.20260708.00.00",
+        version = "2.20260708.05.00",
         id = "1",
         userAgent = UA_WEB,
     )
@@ -457,6 +457,22 @@ object InnerTubeClient {
     /** Next page of a search, addressed by the continuation token of the previous page. */
     suspend fun searchContinuation(token: String): JsonNode? =
         post("search", WEB, linkedMapOf("continuation" to token))
+
+    /**
+     * Any browse page, addressed by its browse id. The home page categories are
+     * answered here: each category is a topic channel whose feed comes straight
+     * from the browse endpoint the web client itself uses. [params] selects a
+     * channel tab when a category publishes through one instead of its home page.
+     */
+    suspend fun browse(browseId: String, params: String?): JsonNode? {
+        val body = linkedMapOf<String, Any>("browseId" to browseId)
+        if (!params.isNullOrBlank()) body["params"] = params
+        return post("browse", WEB, body)
+    }
+
+    /** Next page of a browse feed, addressed by the continuation token of the previous page. */
+    suspend fun browseContinuation(token: String): JsonNode? =
+        post("browse", WEB, linkedMapOf("continuation" to token))
 
     /** Watch-next feed of [videoId]: the related videos shelf and the upload date. */
     suspend fun next(videoId: String): JsonNode? =

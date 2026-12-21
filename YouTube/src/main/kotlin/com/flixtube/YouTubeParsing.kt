@@ -144,6 +144,47 @@ object YouTubeParsing {
         for (item in relatedVideos(root)) {
             if (seen.add(item.videoId)) out.add(item)
         }
+        for (item in shortLockupVideos(root)) {
+            if (seen.add(item.videoId)) out.add(item)
+        }
+        return out
+    }
+
+    /**
+     * Shorts of a channel page, carried by the shorts lockup view models. The
+     * video id hides in the reel watch command of the tap action (with the shelf
+     * item entity id as a spare), and the title is the accessibility label minus
+     * its trailing view count.
+     */
+    fun shortLockupVideos(root: JsonNode?): List<VideoItem> {
+        if (root == null) return emptyList()
+        val lockups = mutableListOf<JsonNode>()
+        collect(root, "shortsLockupViewModel", lockups)
+        val out = mutableListOf<VideoItem>()
+        for (sl in lockups) {
+            val watch = sl.path("onTap").path("innertubeCommand").path("reelWatchEndpoint")
+            val id = text(watch, "videoId")
+                ?: text(sl, "entityId")?.removePrefix("shorts-shelf-item-")
+                ?: continue
+            if (!Regex("""^[A-Za-z0-9_-]{11}$""").matches(id)) continue
+            val title = text(sl, "accessibilityText")
+                ?.replace(Regex(""",\s*[^,]*\s*-\s*play Short$"""), "")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: "Shorts"
+            out.add(
+                VideoItem(
+                    videoId = id,
+                    title = title,
+                    author = null,
+                    lengthLabel = null,
+                    viewsLabel = null,
+                    publishedLabel = null,
+                    thumbnail = largestThumbnail(watch, "thumbnail"),
+                    isLive = false,
+                )
+            )
+        }
         return out
     }
 
